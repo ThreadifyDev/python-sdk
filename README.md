@@ -289,6 +289,11 @@ from threadify import Threadify, WaitOptions, ThreadifyError
 connection = await Threadify.connect(api_key, engine_url="https://threadify.example.com", service_name="payments")
 threads = await connection.get_threads_by_ref({"order_id": "ORD-1001"}, status="active", limit=25)
 thread = await connection.thread("order:ORD-1001")
+paths = await thread.next()  # Unranked possible Contract paths.
+eligibility = await thread.can(action="charge")
+if not eligibility.allowed:
+    raise RuntimeError(eligibility.reason)
+advice = await thread.should(action="charge")  # Optional; never grants execution.
 grant = await thread.wait_for("charge", WaitOptions(timeout=15))
 # Execute the permitted business operation here.
 result = await thread.step("charge").add_context({"amount": 42}).success("charged", wait_for=True, timeout=15)
@@ -301,6 +306,9 @@ await thread.wait_for_validation("charge", result.step_id)
 ID into the subsequent step report and its default idempotency key. It sends one
 request and waits for a final correlated response. The old notification-only
 helper is named `wait_for_notification()`; it does not authorize execution.
+`can()`, `should()`, and `next()` are read-only GraphQL decisions. `next()`
+returns multiple paths without ranking them; `wait_for()` makes the atomic
+claim before a guarded side effect.
 
 Timeouts are in **seconds**, at most 300. Cancelling the Python task or reaching
 its timeout cancels the remote wait. Before reporting a granted operation, use

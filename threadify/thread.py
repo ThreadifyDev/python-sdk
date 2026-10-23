@@ -139,6 +139,41 @@ class ThreadInstance:
 
         return await wait_for_permission(self, step_name, options)
 
+    async def can(
+        self,
+        *,
+        action: str | None = None,
+        goal: str | None = None,
+        context: dict[str, str | int | float | bool] | None = None,
+    ):
+        """Check Contract eligibility without claiming execution."""
+        from threadify.decisions import CAN_QUERY, CanDecision, candidate_variables
+
+        variables = candidate_variables(action, goal)
+        if context is not None and not isinstance(context, dict):
+            raise TypeError("context must be a JSON object")
+        variables.update({"threadId": self.thread_id, "context": context})
+        data = await self._conn._get_data_retriever()._client.query(CAN_QUERY, variables)
+        return CanDecision.from_payload(data["can"])
+
+    async def should(self, *, action: str | None = None, goal: str | None = None):
+        """Get classifier advice about a candidate; this is not permission."""
+        from threadify.decisions import SHOULD_QUERY, ShouldDecision, candidate_variables
+
+        variables = candidate_variables(action, goal)
+        variables["threadId"] = self.thread_id
+        data = await self._conn._get_data_retriever()._client.query(SHOULD_QUERY, variables)
+        return ShouldDecision.from_payload(data["should"])
+
+    async def next(self):
+        """List bounded Contract-valid paths from the current Thread state."""
+        from threadify.decisions import NEXT_QUERY, NextDecision
+
+        data = await self._conn._get_data_retriever()._client.query(
+            NEXT_QUERY, {"threadId": self.thread_id}
+        )
+        return NextDecision.from_payload(data["next"])
+
     async def wait_for_validation(
         self, step_name: str, step_id: str, options: WaitOptions | None = None
     ):
