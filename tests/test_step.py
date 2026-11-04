@@ -42,13 +42,14 @@ class TestThreadStepFluent:
         step.add_context(None)
         assert step.context == {}
 
-    def test_private_context(self):
+    def test_private_context_is_deprecated_alias(self):
         thread = _make_thread()
         step = ThreadStep("s", thread, "svc")
-        step.add_private_context({"secret": "xyz"})
+        with pytest.warns(DeprecationWarning):
+            step.add_private_context({"secret": "xyz"})
         ctx = step.context
         assert ctx["secret"] == "xyz"
-        assert ctx["private_secret"] == "xyz"
+        assert "private_secret" not in ctx
 
 
 class TestIdempotencyKey:

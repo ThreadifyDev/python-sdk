@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -95,15 +96,18 @@ class ThreadStep:
         return self
 
     def add_private_context(self, data: dict[str, Any] | None) -> ThreadStep:
-        """Add private context data (prefixed with 'private_')."""
-        if self._error is not None:
-            return self
-        if data:
-            for k, v in data.items():
-                s = str(v)
-                self._context[k] = s
-                self._context[f"private_{k}"] = s
-        return self
+        """Deprecated: add context exactly like :meth:`add_context`.
+
+        Threadify has no private context. Values are stored and visible like
+        any other context field.
+        """
+        warnings.warn(
+            "add_private_context() is deprecated: Threadify has no private context. "
+            "The values are stored as normal context; use add_context().",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.add_context(data)
 
     def sub_step(
         self,

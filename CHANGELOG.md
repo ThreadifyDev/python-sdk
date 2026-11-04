@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Deprecated
+
+- `ThreadStep.add_private_context()`: Threadify has no private context. It now
+  emits a `DeprecationWarning`, behaves like `add_context()`, and no longer adds a
+  duplicate `private_<key>` field.
+
 ## [0.4.0] - 2026-09-23
 
 ### Breaking changes
