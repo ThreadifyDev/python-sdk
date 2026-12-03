@@ -76,7 +76,7 @@ class Threadify:
     @staticmethod
     async def connect(
         api_key: str,
-        *args: Any,
+        *,
         service_name: str | None = None,
         engine_url: str | None = None,
         ws_url: str | None = None,
@@ -89,22 +89,9 @@ class Threadify:
     ) -> Connection:
         require_non_empty("api_key", api_key)
 
-        legacy_service_name: str | None = None
-        legacy_config: ConnectOptions | None = None
-        for arg in args:
-            if isinstance(arg, str) and legacy_service_name is None:
-                legacy_service_name = arg
-                continue
-            if isinstance(arg, ConnectOptions) and legacy_config is None:
-                legacy_config = arg
-                continue
-            raise TypeError(
-                "invalid connect argument; expected service_name (str) or ConnectOptions"
-            )
-
         cfg = _build_connect_options(
-            base=options or legacy_config,
-            service_name=service_name if service_name is not None else legacy_service_name,
+            base=options,
+            service_name=service_name,
             engine_url=engine_url,
             ws_url=ws_url,
             graphql_url=graphql_url,
@@ -159,7 +146,7 @@ class Threadify:
     @staticmethod
     def create(
         api_key: str,
-        *args: Any,
+        *,
         service_name: str | None = None,
         engine_url: str | None = None,
         ws_url: str | None = None,
@@ -170,22 +157,9 @@ class Threadify:
         logger: logging.Logger | None = None,
         options: ConnectOptions | None = None,
     ) -> ThreadifyFactory:
-        legacy_service_name: str | None = None
-        legacy_config: ConnectOptions | None = None
-        for arg in args:
-            if isinstance(arg, str) and legacy_service_name is None:
-                legacy_service_name = arg
-                continue
-            if isinstance(arg, ConnectOptions) and legacy_config is None:
-                legacy_config = arg
-                continue
-            raise TypeError(
-                "invalid create argument; expected service_name (str) or ConnectOptions"
-            )
-
         cfg = _build_connect_options(
-            base=options or legacy_config,
-            service_name=service_name if service_name is not None else legacy_service_name,
+            base=options,
+            service_name=service_name,
             engine_url=engine_url,
             ws_url=ws_url,
             graphql_url=graphql_url,

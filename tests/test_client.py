@@ -18,7 +18,7 @@ class TestThreadifyConnect:
         ws_connect = AsyncMock(return_value=ws)
         monkeypatch.setattr("threadify.client.websockets.connect", ws_connect)
 
-        conn = await Threadify.connect("test-api-key", "test-service")
+        conn = await Threadify.connect("test-api-key", service_name="test-service")
 
         ws_connect.assert_awaited_once_with("wss://eng.threadify.dev/threads")
         sent_msg = json.loads(ws.send.call_args.args[0])
@@ -47,26 +47,6 @@ class TestThreadifyConnect:
         assert sent_msg["action"] == "connect"
         assert sent_msg["apiKey"] == "test-api-key"
         assert sent_msg["serviceName"] == "test-service"
-        assert conn.is_connected is True
-
-    @pytest.mark.asyncio
-    async def test_connect_legacy_signature_still_supported(self, monkeypatch):
-        ws = AsyncMock()
-        ws.send = AsyncMock()
-        ws.recv = AsyncMock(return_value=json.dumps({"action": "connect", "status": "success"}))
-        ws.close = AsyncMock()
-
-        ws_connect = AsyncMock(return_value=ws)
-        monkeypatch.setattr("threadify.client.websockets.connect", ws_connect)
-
-        conn = await Threadify.connect(
-            "test-api-key",
-            "legacy-service",
-            ConnectOptions(ws_url="wss://example.com/threads"),
-        )
-
-        sent_msg = json.loads(ws.send.call_args.args[0])
-        assert sent_msg["serviceName"] == "legacy-service"
         assert conn.is_connected is True
 
 

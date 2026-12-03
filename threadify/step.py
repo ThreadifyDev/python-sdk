@@ -95,20 +95,6 @@ class ThreadStep:
                 self._context[k] = str(v)
         return self
 
-    def add_private_context(self, data: dict[str, Any] | None) -> ThreadStep:
-        """Deprecated: add context exactly like :meth:`add_context`.
-
-        Threadify has no private context. Values are stored and visible like
-        any other context field.
-        """
-        warnings.warn(
-            "add_private_context() is deprecated: Threadify has no private context. "
-            "The values are stored as normal context; use add_context().",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.add_context(data)
-
     def sub_step(
         self,
         name: str,

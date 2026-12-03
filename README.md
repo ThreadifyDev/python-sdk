@@ -77,10 +77,10 @@ description: Customer workflows
 ```
 
 ```sh
-threadify-cli config set api-url https://threadify.example.com
-threadify-cli login
-threadify-cli profile-types create --file customers.yaml
-threadify-cli profiles create --type-id TYPE_ID --ref-value CUST-001 --name 'Jane Doe'
+threadify config set api-url https://threadify.example.com
+threadify login
+threadify profile-types create --file customers.yaml
+threadify profiles create --type-id TYPE_ID --ref-value CUST-001 --name 'Jane Doe'
 ```
 
 Use the returned profile type ID for `TYPE_ID`. Include `customer_id` in your
