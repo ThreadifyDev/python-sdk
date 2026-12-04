@@ -2,11 +2,33 @@
 
 ## [Unreleased]
 
-### Deprecated
+## [0.5.0] - 2026-12-04
 
-- `ThreadStep.add_private_context()`: Threadify has no private context. It now
-  emits a `DeprecationWarning`, behaves like `add_context()`, and no longer adds a
-  duplicate `private_<key>` field.
+### Breaking changes
+
+- The Engine URL is now the required first argument:
+  `Threadify.connect(engine_url, api_key, *, service_name=..., ...)` and
+  `Threadify.create(engine_url, api_key, ...)`. There is no default hosted
+  Engine any more; the SDK derives the WebSocket and GraphQL paths from the URL.
+- Remove the `engine_url`, `ws_url` and `graphql_url` keyword arguments and the
+  matching `ConnectOptions` fields, along with `DEFAULT_WS_URL` and
+  `derive_graphql_url`.
+- Remove `ThreadStep.add_private_context()`. Threadify has no private context;
+  use `add_context()`.
+- `Threadify.connect()` no longer accepts the legacy positional `service_name`
+  and `ConnectOptions` arguments. Pass them as keywords.
+
+### Added
+
+- Decision helpers on threads: `can()`, `should()` and `next()` return typed
+  `CanDecision`, `ShouldDecision` and `NextDecision` results.
+- `subscribe()` and `unsubscribe()` accept the rulebook spelling of thread
+  events: `$thread.completed`, `$thread.cancelled` and `$thread.*` work the same
+  as `thread.completed`, `thread.cancelled` and `thread.*`.
+
+### Changed
+
+- Values are no longer sent twice as `private_<key>` fields.
 
 ## [0.4.0] - 2026-09-23
 
