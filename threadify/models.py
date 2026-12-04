@@ -7,7 +7,6 @@ from typing import Any, TypedDict
 # --- Constants ---
 
 DEFAULT_CONNECT_TIMEOUT = 10.0  # seconds
-DEFAULT_WS_URL = "wss://eng.threadify.dev/threads"
 DEFAULT_REQUEST_TIMEOUT = 10.0
 DEFAULT_WAIT_TIMEOUT = 5.0
 DEFAULT_MAX_IN_FLIGHT = 10
@@ -119,27 +118,16 @@ class AccessLevel(str, Enum):
 
 @dataclass
 class ConnectOptions:
-    """Configuration for connecting to the Threadify Engine."""
+    """Connection settings. The Engine URL is not one of them: it is the first
+    argument to ``Threadify.connect()``."""
 
     service_name: str = ""
-    engine_url: str = ""
-    ws_url: str = ""
-    graphql_url: str = ""
     debug: bool = False
     max_in_flight: int = DEFAULT_MAX_IN_FLIGHT
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT
     logger: logging.Logger | None = None
 
     def with_defaults(self) -> "ConnectOptions":
-        if self.engine_url:
-            ws, gql = engine_endpoints(self.engine_url)
-            if self.ws_url and self.ws_url != ws or self.graphql_url and self.graphql_url != gql:
-                raise ValueError("Use engine_url without separate transport URLs")
-            self.ws_url, self.graphql_url = ws, gql
-        if not self.ws_url:
-            self.ws_url = DEFAULT_WS_URL
-        if not self.graphql_url and self.ws_url:
-            self.graphql_url = derive_graphql_url(self.ws_url)
         if self.max_in_flight == 0:
             self.max_in_flight = DEFAULT_MAX_IN_FLIGHT
         if self.connect_timeout == 0:
@@ -147,8 +135,6 @@ class ConnectOptions:
         return self
 
     def validate(self) -> None:
-        if not self.ws_url or not self.ws_url.strip():
-            raise ValueError("ws_url is required")
         if not (MIN_MAX_IN_FLIGHT <= self.max_in_flight <= MAX_MAX_IN_FLIGHT):
             raise ValueError(
                 f"max_in_flight must be between {MIN_MAX_IN_FLIGHT} and {MAX_MAX_IN_FLIGHT}"
@@ -279,13 +265,6 @@ class HistoryQueryOptions:
     actor: str = ""
 
 
-def derive_graphql_url(ws_url: str) -> str:
-    """Convert a WebSocket URL to its corresponding GraphQL URL."""
-    out = ws_url.replace("ws://", "http://", 1)
-    out = out.replace("wss://", "https://", 1)
-    return out.replace("/threads", "/graphql", 1)
-
-
 def require_non_empty(name: str, value: str) -> None:
     """Raise ValueError if value is empty or whitespace."""
     if not value or not value.strip():
@@ -306,10 +285,13 @@ def now_iso() -> str:
 
 
 def engine_endpoints(base: str) -> tuple[str, str]:
+    """Return the WebSocket and GraphQL URLs for an Engine base URL."""
     from urllib.parse import urlsplit, urlunsplit
 
     if not isinstance(base, str) or not base.strip():
-        raise ValueError("engine_url must be an absolute HTTP or HTTPS URL")
+        raise ValueError(
+            "engine_url is required: pass your Threadify Engine URL, e.g. https://threadify.example.com"
+        )
     base = base.strip()
     parsed = urlsplit(base)
     if (

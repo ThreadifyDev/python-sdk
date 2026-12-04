@@ -52,7 +52,7 @@ class ThreadifySpanExporter(_SpanExporterBase):
         from opentelemetry.sdk.trace.export import BatchSpanProcessor
         from threadify import Threadify
 
-        conn = await Threadify.connect("api-key", service_name="my-service", ...)
+        conn = await Threadify.connect("https://threadify.example.com", "api-key", service_name="my-service")
         thread = await conn.thread("order:ORD-123", {"label": "Order 123"})
 
         exporter = thread.create_span_exporter(options={"refs": ["orderId"]})

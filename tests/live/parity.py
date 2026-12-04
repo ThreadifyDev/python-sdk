@@ -10,8 +10,8 @@ from threadify import Threadify
 
 async def main():
     conn = await Threadify.connect(
+        os.environ["THREADIFY_ENGINE_URL"],
         os.environ["THREADIFY_API_KEY"],
-        engine_url=os.environ["THREADIFY_ENGINE_URL"],
         service_name="python-checkout",
     )
     try:

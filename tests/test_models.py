@@ -3,33 +3,14 @@ import pytest
 from threadify.models import (
     DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_MAX_IN_FLIGHT,
-    DEFAULT_WS_URL,
     ConnectOptions,
     StepResult,
     StepStatus,
     ValidationSeverity,
-    derive_graphql_url,
     first_non_empty,
     now_iso,
     require_non_empty,
 )
-
-
-class TestDeriveGraphQLURL:
-    def test_wss_to_https(self):
-        assert (
-            derive_graphql_url("wss://api.example.com/threads") == "https://api.example.com/graphql"
-        )
-
-    def test_ws_to_http(self):
-        assert derive_graphql_url("ws://localhost:8080/threads") == "http://localhost:8080/graphql"
-
-    def test_no_replacement_needed(self):
-        url = "https://already-http.com/api"
-        assert derive_graphql_url(url) == url
-
-    def test_empty_string(self):
-        assert derive_graphql_url("") == ""
 
 
 class TestRequireNonEmpty:
@@ -78,46 +59,38 @@ class TestConnectOptions:
     def test_defaults(self):
         opts = ConnectOptions()
         opts.with_defaults()
-        assert opts.ws_url == DEFAULT_WS_URL
         assert opts.max_in_flight == DEFAULT_MAX_IN_FLIGHT
         assert opts.connect_timeout == DEFAULT_CONNECT_TIMEOUT
-        assert opts.graphql_url == derive_graphql_url(DEFAULT_WS_URL)
+        assert not hasattr(opts, "ws_url") and not hasattr(opts, "engine_url")
 
     def test_preserves_custom(self):
         opts = ConnectOptions(
-            ws_url="wss://custom.com/threads",
             max_in_flight=50,
             connect_timeout=30.0,
         )
         opts.with_defaults()
-        assert opts.ws_url == "wss://custom.com/threads"
         assert opts.max_in_flight == 50
         assert opts.connect_timeout == 30.0
 
     def test_validate_valid(self):
-        opts = ConnectOptions(ws_url="wss://custom.com/threads", max_in_flight=1)
+        opts = ConnectOptions(max_in_flight=1)
         opts.validate()  # Should not raise.
 
-        opts2 = ConnectOptions(ws_url="wss://custom.com/threads", max_in_flight=100)
+        opts2 = ConnectOptions(max_in_flight=100)
         opts2.validate()  # Should not raise.
 
-    def test_validate_requires_non_empty_ws_url(self):
-        opts = ConnectOptions(ws_url="")
-        with pytest.raises(ValueError, match="ws_url is required"):
-            opts.validate()
-
     def test_validate_too_low(self):
-        opts = ConnectOptions(ws_url="wss://custom.com/threads", max_in_flight=0)
+        opts = ConnectOptions(max_in_flight=0)
         with pytest.raises(ValueError, match="max_in_flight"):
             opts.validate()
 
     def test_validate_too_high(self):
-        opts = ConnectOptions(ws_url="wss://custom.com/threads", max_in_flight=101)
+        opts = ConnectOptions(max_in_flight=101)
         with pytest.raises(ValueError, match="max_in_flight"):
             opts.validate()
 
     def test_validate_negative(self):
-        opts = ConnectOptions(ws_url="wss://custom.com/threads", max_in_flight=-1)
+        opts = ConnectOptions(max_in_flight=-1)
         with pytest.raises(ValueError, match="max_in_flight"):
             opts.validate()
 

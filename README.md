@@ -28,6 +28,7 @@ from threadify import Threadify
 async def main():
     try:
         conn = await Threadify.connect(
+            "https://threadify.example.com",  # your Engine URL
             "your-api-key",
             service_name="orders-service",
         )
@@ -62,7 +63,7 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-For self-hosting, pass `engine_url="https://threadify.example.com"`. WebSocket and GraphQL paths are derived from that base, including reverse-proxy prefixes. Explicit `ws_url` and `graphql_url` remain available for split deployments.
+The Engine URL is the first argument and is required: Threadify is self-hosted, so there is no default Engine. Use the URL from **Settings → Engine**. WebSocket and GraphQL paths are derived from it, including reverse-proxy prefixes.
 
 ## Entity profiles
 
@@ -92,12 +93,10 @@ dashboard to explore that history and configure metrics.
 
 ### Connect options
 
-Use keyword arguments with `Threadify.connect(...)`:
+`Threadify.connect(engine_url, api_key, ...)` takes the Engine URL (one HTTP(S)
+base, including any proxy prefix) and API key first, then these keyword arguments:
 
 - `service_name`
-- `engine_url` (one HTTP(S) deployment base, including any proxy prefix)
-- `ws_url` (optional, defaults to production)
-- `graphql_url`
 - `debug`
 - `max_in_flight`
 - `connect_timeout`
@@ -108,6 +107,7 @@ Example:
 from threadify import Threadify
 
 conn = await Threadify.connect(
+    "https://threadify.example.com",
     "your-api-key",
     service_name="inventory-service",
     debug=True,
@@ -231,7 +231,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from threadify import Threadify
 
-conn = await Threadify.connect("api-key", service_name="checkout-service")
+conn = await Threadify.connect("https://threadify.example.com", "api-key", service_name="checkout-service")
 
 # Create exporter
 exporter = conn.create_span_exporter(options={"refs": ["order.id", "customer.id"]})
@@ -286,7 +286,7 @@ python3 -m pytest
 ```python
 from threadify import Threadify, WaitOptions, ThreadifyError
 
-connection = await Threadify.connect(api_key, engine_url="https://threadify.example.com", service_name="payments")
+connection = await Threadify.connect("https://threadify.example.com", api_key, service_name="payments")
 threads = await connection.get_threads_by_ref({"order_id": "ORD-1001"}, status="active", limit=25)
 thread = await connection.thread("order:ORD-1001")
 paths = await thread.next()  # Unranked possible Contract paths.

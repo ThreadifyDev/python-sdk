@@ -4,7 +4,6 @@ import asyncio
 import json
 import logging
 from dataclasses import fields
-from typing import Any
 
 import websockets
 
@@ -19,6 +18,7 @@ from threadify.models import (
     FIELD_STATUS,
     STATUS_SUCCESS,
     ConnectOptions,
+    engine_endpoints,
     require_non_empty,
 )
 
@@ -31,10 +31,7 @@ def _copy_connect_options(src: ConnectOptions) -> ConnectOptions:
 def _build_connect_options(
     *,
     base: ConnectOptions | None,
-    engine_url: str | None = None,
     service_name: str | None,
-    ws_url: str | None,
-    graphql_url: str | None,
     debug: bool | None,
     max_in_flight: int | None,
     connect_timeout: float | None,
@@ -42,16 +39,8 @@ def _build_connect_options(
 ) -> ConnectOptions:
     cfg = _copy_connect_options(base) if base else ConnectOptions()
 
-    if engine_url is not None:
-        if ws_url is not None or graphql_url is not None:
-            raise ValueError("Use engine_url without separate transport URLs")
-        cfg.engine_url = engine_url
     if service_name is not None:
         cfg.service_name = service_name
-    if ws_url is not None:
-        cfg.ws_url = ws_url
-    if graphql_url is not None:
-        cfg.graphql_url = graphql_url
     if debug is not None:
         cfg.debug = debug
     if max_in_flight is not None:
@@ -75,26 +64,27 @@ class Threadify:
 
     @staticmethod
     async def connect(
+        engine_url: str,
         api_key: str,
         *,
         service_name: str | None = None,
-        engine_url: str | None = None,
-        ws_url: str | None = None,
-        graphql_url: str | None = None,
         debug: bool | None = None,
         max_in_flight: int | None = None,
         connect_timeout: float | None = None,
         logger: logging.Logger | None = None,
         options: ConnectOptions | None = None,
     ) -> Connection:
+        """Connect to your Threadify Engine.
+
+        ``engine_url`` is your Engine's base URL, e.g. ``https://threadify.example.com``;
+        the SDK derives its WebSocket and GraphQL paths, including any proxy prefix.
+        """
+        ws_url, graphql_url = engine_endpoints(engine_url)
         require_non_empty("api_key", api_key)
 
         cfg = _build_connect_options(
             base=options,
             service_name=service_name,
-            engine_url=engine_url,
-            ws_url=ws_url,
-            graphql_url=graphql_url,
             debug=debug,
             max_in_flight=max_in_flight,
             connect_timeout=connect_timeout,
@@ -103,7 +93,7 @@ class Threadify:
 
         try:
             ws = await asyncio.wait_for(
-                websockets.connect(cfg.ws_url),
+                websockets.connect(ws_url),
                 timeout=cfg.connect_timeout,
             )
         except Exception as exc:
@@ -135,7 +125,7 @@ class Threadify:
             ws=ws,
             api_key=api_key,
             service_name=cfg.service_name,
-            graphql_url=cfg.graphql_url,
+            graphql_url=graphql_url,
             debug=cfg.debug,
             max_in_flight=cfg.max_in_flight,
             logger=cfg.logger,
@@ -145,30 +135,27 @@ class Threadify:
 
     @staticmethod
     def create(
+        engine_url: str,
         api_key: str,
         *,
         service_name: str | None = None,
-        engine_url: str | None = None,
-        ws_url: str | None = None,
-        graphql_url: str | None = None,
         debug: bool | None = None,
         max_in_flight: int | None = None,
         connect_timeout: float | None = None,
         logger: logging.Logger | None = None,
         options: ConnectOptions | None = None,
     ) -> ThreadifyFactory:
+        engine_endpoints(engine_url)  # fail early on a missing or invalid URL
         cfg = _build_connect_options(
             base=options,
             service_name=service_name,
-            engine_url=engine_url,
-            ws_url=ws_url,
-            graphql_url=graphql_url,
             debug=debug,
             max_in_flight=max_in_flight,
             connect_timeout=connect_timeout,
             logger=logger,
         )
         return ThreadifyFactory(
+            engine_url=engine_url,
             api_key=api_key,
             options=cfg,
         )
@@ -177,11 +164,13 @@ class Threadify:
 class ThreadifyFactory:
     def __init__(
         self,
+        engine_url: str,
         api_key: str,
         options: ConnectOptions,
     ):
+        self._engine_url = engine_url
         self._api_key = api_key
         self._options = _copy_connect_options(options)
 
     async def connect(self) -> Connection:
-        return await Threadify.connect(self._api_key, options=self._options)
+        return await Threadify.connect(self._engine_url, self._api_key, options=self._options)

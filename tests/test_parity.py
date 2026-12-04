@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from threadify import ConnectOptions, ThreadifyError, WaitOptions
+from threadify import ThreadifyError, WaitOptions
 from threadify.connection import Connection
 from threadify.models import engine_endpoints, reference_query
 from threadify.thread import ThreadInstance
@@ -72,9 +72,6 @@ async def cleanup(ws, conn):
 )
 def test_engine_url_preserves_prefix(base, expected):
     assert engine_endpoints(base) == expected
-    cfg = ConnectOptions(engine_url=base).with_defaults()
-    assert (cfg.ws_url, cfg.graphql_url) == expected
-    assert cfg.with_defaults().graphql_url == expected[1]
 
 
 @pytest.mark.parametrize(
@@ -305,7 +302,7 @@ async def test_http_policy_errors_keep_status_and_code(monkeypatch, status, code
     rejection.response = SimpleNamespace(status_code=status)
     monkeypatch.setattr("threadify.client.websockets.connect", AsyncMock(side_effect=rejection))
     with pytest.raises(ThreadifyError) as error:
-        await Threadify.connect("fixture-key", engine_url="https://example.com")
+        await Threadify.connect("https://example.com", "fixture-key")
     assert (error.value.status, error.value.code) == (status, code)
     client = GraphQLClient("https://example.com/graphql", "fixture-key")
     await client._client.aclose()

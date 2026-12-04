@@ -6,10 +6,10 @@ from threadify import Threadify
 
 async def main():
     api_key = os.getenv("THREADIFY_API_KEY", "your-api-key")
+    engine_url = os.getenv("THREADIFY_ENGINE_URL", "http://localhost:8081")
 
-    # 1. Connect to Threadify
-    # The production WebSocket URL is used by default when ws_url is omitted.
-    async with await Threadify.connect(api_key, service_name="orders-service") as conn:
+    # 1. Connect to your Threadify Engine
+    async with await Threadify.connect(engine_url, api_key, service_name="orders-service") as conn:
         print("Connected to Threadify!")
 
         # 2. Create or resume the order using its durable application identifier.
