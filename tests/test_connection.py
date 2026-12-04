@@ -354,6 +354,29 @@ class TestNotificationHandling:
         assert "step.success:order_placed" not in conn._notification_handlers
 
     @pytest.mark.asyncio
+    async def test_subscribe_accepts_rulebook_thread_event_spelling(self):
+        conn = _make_connection()
+        calls = []
+
+        conn.subscribe("$thread.completed", calls.append)
+        assert "thread.completed:global" in conn._notification_handlers
+
+        conn._handle_notification(
+            {
+                "notificationId": "n-thread-1",
+                "threadId": "t-1",
+                "stepName": "global",
+                "source": "thread",
+                "notificationType": "thread.completed",
+            },
+            "ack-thread-1",
+        )
+        assert len(calls) == 1
+
+        conn.unsubscribe("$thread.completed")
+        assert "thread.completed:global" not in conn._notification_handlers
+
+    @pytest.mark.asyncio
     async def test_subscribe_none_handler(self):
         conn = _make_connection()
         with pytest.raises(ValueError, match="handler"):

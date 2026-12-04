@@ -508,6 +508,7 @@ class Connection:
         if actual_handler is None:
             raise ValueError("handler cannot be None")
 
+        event = _normalize_event(event)
         source, event_type = _parse_event(event)
         event_types = _build_event_types(source, event_type)
         asyncio.ensure_future(self._send_subscription(step_name, event_types))
@@ -524,7 +525,7 @@ class Connection:
             step_name: Step name (default: global / thread-level).
         """
         target_step = step_name or "global"
-        key = f"{event}:{target_step}"
+        key = f"{_normalize_event(event)}:{target_step}"
         self._notification_handlers.pop(key, None)
 
         has_handlers = any(k.endswith(f":{target_step}") for k in self._notification_handlers)
@@ -704,6 +705,11 @@ class Connection:
 
     def _remove_thread(self, thread_id: str) -> None:
         self._threads.pop(thread_id, None)
+
+
+def _normalize_event(event: str) -> str:
+    """Rulebooks name thread events with a "$" ("$thread.completed"); accept that spelling too."""
+    return event[1:] if event.startswith("$thread.") else event
 
 
 def _parse_event(event: str) -> tuple[str, str]:
