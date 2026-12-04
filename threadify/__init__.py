@@ -3,8 +3,8 @@ from threadify.client import (
     ThreadifyFactory,
 )
 from threadify.connection import Connection
-from threadify.decisions import CanDecision, NextDecision, NextPath, ShouldDecision
 from threadify.data_retriever import ArchivedStep, ArchivedThread, DataRetriever
+from threadify.decisions import CanDecision, NextDecision, NextPath, ShouldDecision
 from threadify.models import (
     AccessLevel,
     CompleteDataOptions,

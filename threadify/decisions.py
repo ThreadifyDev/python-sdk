@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-
 CAN_QUERY = """
 query Can($threadId: ID!, $action: String, $goal: String, $context: JSON) {
   can(threadId: $threadId, action: $action, goal: $goal, context: $context) {
