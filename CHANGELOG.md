@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-05
+
 ### Added
 
 - `Connection.record(thread_key, step_name, *, status=..., context=...,
