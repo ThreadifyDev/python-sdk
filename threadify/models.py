@@ -153,6 +153,7 @@ class StepResult:
     duplicate: bool = False
     step_id: str = ""
     validation: Any = None
+    thread_key: str = ""
 
 
 @dataclass
@@ -341,3 +342,13 @@ class ThreadOptions(TypedDict, total=False):
     tags: list[str]
     service_name: str
     role: str
+
+
+class RecordThreadOptions(TypedDict, total=False):
+    """Creation defaults for Connection.record(); resuming keeps stored values."""
+
+    label: str
+    contract: str
+    role: str
+    refs: dict[str, str]
+    tags: list[str]

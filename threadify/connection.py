@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
-from collections.abc import Callable
+import math
+from collections.abc import AsyncIterator, Callable
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -27,6 +29,8 @@ from threadify.models import (
     FIELD_ACTION,
     FIELD_CONTRACT_NAME,
     FIELD_EVENT_TYPES,
+    FIELD_FINISHED_AT,
+    FIELD_IDEMPOTENCY_KEY,
     FIELD_MESSAGE,
     FIELD_NOTIFICATION,
     FIELD_NOTIFICATION_ID,
@@ -36,14 +40,19 @@ from threadify.models import (
     FIELD_REFS,
     FIELD_ROLE,
     FIELD_SERVICE_NAME,
+    FIELD_STARTED_AT,
     FIELD_STATUS,
     FIELD_STEP_NAME,
     FIELD_TAGS,
     FIELD_THREAD_ID,
     FIELD_THREAD_ID_ACK,
     FIELD_THREAD_TOKEN,
+    STATUS_ERROR,
+    STATUS_FAILED,
     STATUS_SUCCESS,
+    RecordThreadOptions,
     RefQuery,
+    StepResult,
     ThreadOptions,
     first_non_empty,
     require_non_empty,
@@ -85,6 +94,10 @@ class Connection:
         self._response_wait_lock = asyncio.Lock()
         self._closed_event = asyncio.Event()
         self._requests: dict[str, asyncio.Future] = {}
+        # Operations awaiting an Engine reply; close() drains these first.
+        self._in_flight = 0
+        self._idle = asyncio.Event()
+        self._idle.set()
 
         self._data_retriever: DataRetriever | None = None
 
@@ -147,7 +160,49 @@ class Connection:
             except Exception:
                 pass
 
+    def _begin(self) -> None:
+        self._in_flight += 1
+        self._idle.clear()
+
+    def _end(self) -> None:
+        self._in_flight -= 1
+        if self._in_flight == 0:
+            self._idle.set()
+
+    @contextlib.asynccontextmanager
+    async def _track(self) -> AsyncIterator[None]:
+        """Count an operation as in flight until its reply arrives or it fails."""
+        self._begin()
+        try:
+            yield
+        finally:
+            self._end()
+
+    async def _drain(self, timeout: float) -> None:
+        """Wait until nothing is in flight, the socket drops, or timeout passes.
+
+        After each idle point it yields once more, so a continuation that
+        sends a follow-up message (a step after its thread() reply) is
+        counted before close() proceeds.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        await asyncio.sleep(0)
+        while self._in_flight and self._connected:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._idle.wait(), remaining)
+            await asyncio.sleep(0)
+
     async def _wait_response(
+        self, match: Callable[[dict], bool], timeout: float = 10.0
+    ) -> dict[str, Any]:
+        async with self._track():
+            return await self._wait_response_tracked(match, timeout)
+
+    async def _wait_response_tracked(
         self, match: Callable[[dict], bool], timeout: float = 10.0
     ) -> dict[str, Any]:
         response = asyncio.create_task(self._wait_response_legacy(match, timeout))
@@ -185,6 +240,7 @@ class Connection:
             await self._send({**message, "requestId": request_id})
             return await future
 
+        self._begin()
         try:
             response = await asyncio.wait_for(exchange(), timeout)
             if asyncio.get_running_loop().time() >= deadline:
@@ -214,6 +270,7 @@ class Connection:
                 request_id=request_id,
             ) from exc
         finally:
+            self._end()
             self._requests.pop(request_id, None)
             if not future.done():
                 future.cancel()
@@ -308,6 +365,147 @@ class Connection:
         thread.refs = dict(response.get("refs") or {})
         thread.tags = list(response.get("tags") or [])
         return thread
+
+    async def record(
+        self,
+        thread_key: str,
+        step_name: str,
+        *,
+        status: str = STATUS_SUCCESS,
+        context: dict[str, Any] | None = None,
+        message: str | dict | None = None,
+        idempotency_key: str | None = None,
+        service_name: str | None = None,
+        thread: RecordThreadOptions | None = None,
+        wait_for: bool = False,
+        timeout: float = 10.0,
+    ) -> StepResult:
+        """Record one step on the thread named by ``thread_key``.
+
+        The Engine creates or resumes the thread and records the step in one
+        message, so a thread can never be left without the step that caused it
+        (for example when the process closes between thread() and step()).
+        ``thread`` holds creation defaults: label, contract, role, refs, tags.
+        """
+        from types import SimpleNamespace
+
+        from threadify.step import ThreadStep
+        from threadify.waiting import ThreadifyError, checked_validation, validate_timeout
+
+        if not isinstance(thread_key, str) or not thread_key.strip():
+            raise ValueError("thread_key must be a non-empty string")
+        thread_key = thread_key.strip()
+        if len(thread_key.encode("utf-8")) > 1024:
+            raise ValueError("thread_key exceeds 1024 bytes")
+        if not isinstance(step_name, str) or not step_name.strip():
+            raise ValueError("step_name must be a non-empty string")
+        if status not in (STATUS_SUCCESS, STATUS_FAILED, STATUS_ERROR):
+            raise ValueError("status must be 'success', 'failed' or 'error'")
+        if context is not None and not isinstance(context, dict):
+            raise TypeError("context must be a dictionary")
+        if thread is not None and not isinstance(thread, dict):
+            raise TypeError("thread options must be a dictionary")
+        opts = thread or {}
+        unknown = opts.keys() - {"label", "contract", "role", "refs", "tags"}
+        if unknown:
+            raise TypeError(f"unknown thread options: {', '.join(sorted(unknown))}")
+        for name in ("label", "contract", "role"):
+            if name in opts and (not isinstance(opts[name], str) or not opts[name].strip()):
+                raise TypeError(f"{name} must be a non-empty string when supplied")
+        if "refs" in opts and (
+            not isinstance(opts["refs"], dict)
+            or any(
+                not isinstance(key, str) or not key.strip() or not isinstance(value, str)
+                for key, value in opts["refs"].items()
+            )
+        ):
+            raise TypeError("refs must be a dictionary of strings")
+        if "tags" in opts and (
+            not isinstance(opts["tags"], list)
+            or any(not isinstance(tag, str) or not tag.strip() for tag in opts["tags"])
+        ):
+            raise ValueError("tags must be a list of non-empty strings")
+        validate_timeout(timeout)
+        if not self._connected:
+            raise ConnectionError("Threadify connection closed")
+
+        # Build the event exactly as thread.step(...).success() would.
+        stub = SimpleNamespace(thread_id=None, _invocation_grants={}, _conn=self)
+        step = ThreadStep(step_name.strip(), stub, service_name or self._service_name)
+        if context is not None:
+            step.add_context(context)
+        if idempotency_key is not None:
+            step.idempotency_key(idempotency_key)
+        if step._error is not None:
+            raise step._error
+        step._finalize(status, message)
+        step._event[FIELD_IDEMPOTENCY_KEY] = step._generate_idempotency_key()
+        event = {k: v for k, v in step._event.items() if k != FIELD_THREAD_ID}
+        event["threadKey"] = thread_key
+        thread_fields = {}
+        for option, field in (
+            ("label", "label"),
+            ("contract", FIELD_CONTRACT_NAME),
+            ("role", FIELD_ROLE),
+            ("refs", FIELD_REFS),
+            ("tags", FIELD_TAGS),
+        ):
+            if option in opts:
+                thread_fields[field] = opts[option]
+        if thread_fields:
+            event["thread"] = thread_fields
+        if wait_for:
+            event.update(waitFor=True, timeoutMs=math.ceil(timeout * 1000))
+
+        key = event[FIELD_IDEMPOTENCY_KEY]
+        timestamp = first_non_empty(
+            event.get(FIELD_FINISHED_AT, ""), event.get(FIELD_STARTED_AT, "")
+        )
+        try:
+            acknowledgement = await self._request(event, timeout)
+        except Exception as exc:
+            exc.idempotency_key = key
+            exc.thread_key = thread_key
+            response = getattr(exc, "response", None) or {}
+            if not wait_for and getattr(exc, "is_duplicate", False):
+                return StepResult(
+                    step_name=event[FIELD_STEP_NAME],
+                    thread_id=response.get(FIELD_THREAD_ID, ""),
+                    status=status,
+                    idempotency_key=key,
+                    timestamp=timestamp,
+                    duplicate=True,
+                    thread_key=thread_key,
+                )
+            if response.get("message") == "Thread ID is required":
+                raise ThreadifyError(
+                    "THREADIFY_UNSUPPORTED_ENGINE",
+                    "This Engine does not accept threadKey on steps; "
+                    "upgrade the Engine or use thread() then step()",
+                    response=response,
+                    idempotency_key=key,
+                    thread_key=thread_key,
+                ) from exc
+            raise
+
+        validation = None
+        if wait_for:
+            step_id = acknowledgement.get("stepId")
+            if not step_id:
+                raise ThreadifyError(
+                    "THREADIFY_INVALID_WAIT_RESPONSE", "Engine did not return an event ID"
+                )
+            validation = checked_validation(acknowledgement.get("validation"), step_id)
+        return StepResult(
+            step_id=acknowledgement.get("stepId", ""),
+            validation=validation,
+            step_name=event[FIELD_STEP_NAME],
+            thread_id=acknowledgement.get(FIELD_THREAD_ID, ""),
+            status=status,
+            idempotency_key=key,
+            timestamp=timestamp,
+            thread_key=thread_key,
+        )
 
     async def start(
         self,
@@ -443,7 +641,22 @@ class Connection:
         self._logger.debug(f"Joined thread: {thread_id}, Role: {thread_role}")
         return thread
 
-    async def close(self) -> None:
+    async def close(self, timeout: float = 5.0) -> None:
+        """Close the connection.
+
+        Requests already sent (a thread() call and the step that follows it,
+        step reports, waits) get up to ``timeout`` seconds to receive their
+        replies before the Engine is asked to close.
+        """
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout < 0
+        ):
+            raise ValueError("close timeout must be a non-negative number of seconds")
+        if self._connected:
+            await self._drain(timeout)
         if not self._connected:
             await self._ws.close()
             return

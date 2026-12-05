@@ -186,34 +186,7 @@ class ThreadStep:
         if self._error is not None:
             raise self._error
 
-        if not self._event.get(FIELD_FINISHED_AT):
-            self._event[FIELD_FINISHED_AT] = now_iso()
-        self._event[FIELD_STATUS] = status
-        self._event[FIELD_CONTEXT] = self._context
-
-        # Handle optional message/data.
-        if message_or_data is not None:
-            if self._metadata is None:
-                self._metadata = {}
-            if isinstance(message_or_data, str) and message_or_data:
-                self._metadata[FIELD_MESSAGE] = message_or_data
-            elif isinstance(message_or_data, dict) and message_or_data:
-                self._metadata.update(message_or_data)
-
-        if self._metadata:
-            self._event[FIELD_THREADIFY_METADATA] = self._metadata
-
-        # Attach sub-steps.
-        if self._sub_steps:
-            self._event[FIELD_SUB_STEPS] = [
-                {
-                    "name": ss.name,
-                    "status": ss.status,
-                    "payload": ss.payload,
-                    "recordedAt": ss.recorded_at,
-                }
-                for ss in self._sub_steps
-            ]
+        self._finalize(status, message_or_data)
 
         from threadify.waiting import ThreadifyError, checked_validation, validate_timeout
 
@@ -283,16 +256,53 @@ class ThreadStep:
             ),
         )
 
+    def _finalize(self, status: str, message_or_data: str | dict | None = None) -> None:
+        """Fill in the final status, message/data and sub-steps.
+
+        Shared by stop() and Connection.record() so both send the same event.
+        """
+        if not self._event.get(FIELD_FINISHED_AT):
+            self._event[FIELD_FINISHED_AT] = now_iso()
+        self._event[FIELD_STATUS] = status
+        self._event[FIELD_CONTEXT] = self._context
+
+        # Handle optional message/data.
+        if message_or_data is not None:
+            if self._metadata is None:
+                self._metadata = {}
+            if isinstance(message_or_data, str) and message_or_data:
+                self._metadata[FIELD_MESSAGE] = message_or_data
+            elif isinstance(message_or_data, dict) and message_or_data:
+                self._metadata.update(message_or_data)
+
+        if self._metadata:
+            self._event[FIELD_THREADIFY_METADATA] = self._metadata
+
+        # Attach sub-steps.
+        if self._sub_steps:
+            self._event[FIELD_SUB_STEPS] = [
+                {
+                    "name": ss.name,
+                    "status": ss.status,
+                    "payload": ss.payload,
+                    "recordedAt": ss.recorded_at,
+                }
+                for ss in self._sub_steps
+            ]
+
     async def _send_event(self) -> dict[str, Any]:
         """Transmit the event and wait for a response."""
         if not self._thread.thread_id:
             raise RuntimeError("Thread not started")
 
-        await self._thread._send(self._event)
+        # Counted as in flight from before the send, so close() never slips
+        # between this event and its acknowledgement.
+        async with self._thread._conn._track():
+            await self._thread._send(self._event)
 
-        resp = await self._thread._conn._wait_response(
-            lambda m: m.get(FIELD_ACTION) == ACTION_RECORD_THREAD_EVENT
-        )
+            resp = await self._thread._conn._wait_response(
+                lambda m: m.get(FIELD_ACTION) == ACTION_RECORD_THREAD_EVENT
+            )
 
         if resp.get(FIELD_STATUS) != STATUS_SUCCESS:
             msg = resp.get(FIELD_MESSAGE, "failed to record step event")

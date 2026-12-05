@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+### Added
+
+- `Connection.record(thread_key, step_name, *, status=..., context=...,
+  message=..., idempotency_key=..., service_name=..., thread=...,
+  wait_for=..., timeout=...)` creates or resumes the thread and records the
+  step in one message. Use it when nothing else needs the thread handle: a
+  process that closes or exits mid-report can no longer leave a thread with no
+  step. `thread` takes `label`, `contract`, `role`, `refs` and `tags`
+  (`RecordThreadOptions`). Needs an Engine that accepts `threadKey` on
+  `recordThreadEvent`; older Engines raise `THREADIFY_UNSUPPORTED_ENGINE`.
+- `StepResult.thread_key`, set by `record()`.
+
+### Fixed
+
+- `close(timeout=5.0)` waits for requests already sent (for example a
+  `thread()` call and the step that follows it) before closing. Previously a
+  close during `thread()` could drop the step that came next.
+
 ## [0.5.0] - 2026-12-04
 
 ### Breaking changes
