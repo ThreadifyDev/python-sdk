@@ -1,9 +1,20 @@
 # OTel thread keys
 
-The exporter selects an explicit `threadify.thread_id`, then
-`threadify.thread_key`, then `workflow.run_id`, then trace-only correlation.
-Different traces with the same thread key share a thread and its pinned contract.
-Conflicting keys or contracts and closed threads are rejected by the Engine.
+Identity precedence is:
+
+1. `threadify.thread_token`: a signed invitation token (from `invite_party` or Dashboard **Invite a team / party**). Redeems the invite, attaches the caller's team to the thread, and binds the trace to it. Conflicts with a mismatched `threadify.thread_id` are rejected.
+2. `threadify.thread_id`: an existing internal thread ID (same team only; targeting another team's thread fails with `invite_required`).
+3. `threadify.thread_key`: application-owned run key (scoped per team).
+4. `workflow.run_id`: optional fallback (scoped per team).
+5. Trace-only correlation: fallback (scoped per team).
+
+Different traces within the same team carrying the same thread key share a
+thread and its pinned contract. Because keys and trace IDs are derived **per
+team** (the `Default` team keeps the legacy unscoped derivation; non-default
+teams derive isolated IDs per team), two different teams using the same key or
+trace ID get separate threads — use `threadify.thread_token` for cross-team span
+joining. Conflicting keys or contracts and closed threads are rejected by the
+Engine.
 
 ```python
 await connection.thread("agent-session:123", {
@@ -36,8 +47,9 @@ Root spans of keyed sessions do not finish the whole thread. For a free-form
 keyed session, the Boolean span attribute `threadify.run.complete = True`
 explicitly completes the run after all spans in that batch are recorded.
 Contracted threads finish through their contract; the exporter does not close
-them when a root span or explicit run-complete marker arrives. Explicit internal
-thread IDs are also never automatically completed by the exporter.
+them when a root span or explicit run-complete marker arrives. Spans attached
+via `threadify.thread_token` or `threadify.thread_id` are also never
+automatically completed on root export.
 
 Trace/span IDs remain in step context and idempotency keys. A late conflicting
 identity is rejected; existing stored threads are not merged. Trace-only spans

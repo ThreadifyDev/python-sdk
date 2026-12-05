@@ -13,12 +13,20 @@
   (`RecordThreadOptions`). Needs an Engine that accepts `threadKey` on
   `recordThreadEvent`; older Engines raise `THREADIFY_UNSUPPORTED_ENGINE`.
 - `StepResult.thread_key`, set by `record()`.
+- Team-scoped thread joining and OpenTelemetry correlation: `Connection.join()`
+  accepts signed invite tokens (`token=...`) as the standard cross-team join
+  path and surfaces `invite_required` errors when a plain `thread_id` belongs to
+  another team. `ThreadifySpanExporter` supports `threadify.thread_token`,
+  rejects conflicting `threadify.thread_token` and `threadify.thread_id`, and
+  never auto-completes threads joined by explicit token or ID.
 
 ### Fixed
 
 - `close(timeout=5.0)` waits for requests already sent (for example a
   `thread()` call and the step that follows it) before closing. Previously a
   close during `thread()` could drop the step that came next.
+- `Connection.join()` now correlates responses by `requestId` so concurrent
+  joins and unrelated error frames cannot interfere.
 
 ## [0.5.0] - 2026-12-04
 

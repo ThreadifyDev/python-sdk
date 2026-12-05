@@ -5,6 +5,7 @@ import concurrent.futures
 import logging
 import threading
 import time
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -84,7 +85,10 @@ class ThreadifySpanExporter(_SpanExporterBase):
         # trace_id -> asyncio.Future[ThreadInstance]
         self._trace_threads: dict[str, asyncio.Future[Any]] = {}
         self._resolve_lock = asyncio.Lock()
-        self._trace_references: dict[str, str] = {}
+        self._trace_references: dict[str, tuple[object, str]] = {}
+        self._explicit_target_traces: set[str] = set()
+        self._explicit_target_handles: dict[str, asyncio.TimerHandle] = {}
+        self._cache_ttl_seconds: float = 600.0
 
         self._pending: set[concurrent.futures.Future] = set()
         self._pending_lock = threading.Lock()
@@ -224,6 +228,7 @@ class ThreadifySpanExporter(_SpanExporterBase):
             # Skip internal threadify directives
             if key in {
                 "threadify.thread_key",
+                "threadify.thread_token",
                 "threadify.thread_id",
                 "threadify.contract",
                 "threadify.label",
@@ -300,13 +305,15 @@ class ThreadifySpanExporter(_SpanExporterBase):
         # Root span auto-complete
         parent_ctx = getattr(span, "parent", None)
         parent_span_id = format(parent_ctx.span_id, "016x") if parent_ctx else None
-        correlated = bool(self._thread_key(span))
-        attrs = {
-            **(getattr(getattr(span, "resource", None), "attributes", {}) or {}),
-            **span.attributes,
-        }
+        attrs = self._merged_attrs(span)
+        correlated = bool(self._thread_key(span, attrs))
+        explicit_target = bool(
+            self._trimmed_attr(attrs, "threadify.thread_token")
+            or self._trimmed_attr(attrs, "threadify.thread_id")
+            or trace_id in self._explicit_target_traces
+        )
         if (
-            not attrs.get("threadify.thread_id")
+            not explicit_target
             and not thread.contract_name
             and not thread.contract_id
             and (
@@ -314,24 +321,124 @@ class ThreadifySpanExporter(_SpanExporterBase):
                 or (correlated and span.attributes.get("threadify.run.complete") is True)
             )
         ):
+            cached_entry = self._trace_threads.get(trace_id)
 
             async def complete():
                 if target_status == STATUS_SUCCESS:
                     await thread.complete("Root span completed successfully")
                 else:
                     await thread.close("Root span failed")
-                self._trace_threads.pop(trace_id, None)
+                self._expire_if_same(self._trace_threads, trace_id, cached_entry)
 
             if completions is not None:
                 completions[thread.thread_id] = complete
             else:
                 await complete()
 
-    def _thread_key(self, span: ReadableSpan) -> str | None:
+    @staticmethod
+    def _merged_attrs(span: ReadableSpan) -> dict[str, Any]:
+        resource = getattr(getattr(span, "resource", None), "attributes", None) or {}
+        attrs = getattr(span, "attributes", None) or {}
+        return {**resource, **attrs}
+
+    @staticmethod
+    def _trimmed_attr(attrs: dict[str, Any], key: str) -> str:
+        value = attrs.get(key)
+        return str(value).strip() if value is not None else ""
+
+    @staticmethod
+    def _expire_if_same(mapping: dict[str, Any], key: str, expected: Any) -> None:
+        if mapping.get(key) is expected:
+            mapping.pop(key, None)
+
+    def _remember_trace_reference(self, trace_id: str, thread_key: str) -> None:
+        if trace_id in self._trace_references:
+            return
+        entry = (object(), thread_key)
+        self._trace_references[trace_id] = entry
+        asyncio.get_running_loop().call_later(
+            self._cache_ttl_seconds,
+            self._expire_if_same,
+            self._trace_references,
+            trace_id,
+            entry,
+        )
+
+    def _mark_explicit_target_trace(self, trace_id: str) -> None:
+        prev = self._explicit_target_handles.pop(trace_id, None)
+        if prev is not None:
+            prev.cancel()
+        self._explicit_target_traces.add(trace_id)
+        loop = asyncio.get_running_loop()
+        handle: asyncio.TimerHandle | None = None
+
+        def expire() -> None:
+            if self._explicit_target_handles.get(trace_id) is handle:
+                self._explicit_target_handles.pop(trace_id, None)
+                self._explicit_target_traces.discard(trace_id)
+
+        handle = loop.call_later(self._cache_ttl_seconds, expire)
+        self._explicit_target_handles[trace_id] = handle
+
+    def _clear_explicit_target_trace(self, trace_id: str) -> None:
+        prev = self._explicit_target_handles.pop(trace_id, None)
+        if prev is not None:
+            prev.cancel()
+        self._explicit_target_traces.discard(trace_id)
+
+    async def _get_or_cache_trace_thread(
+        self,
+        trace_id: str,
+        loader: Callable[[], Awaitable[Any]],
+        *,
+        explicit: bool = False,
+    ) -> Any:
+        fut = self._trace_threads.get(trace_id)
+        if fut is None:
+            loop = asyncio.get_running_loop()
+            fut = loop.create_future()
+            self._trace_threads[trace_id] = fut
+            if explicit:
+                self._mark_explicit_target_trace(trace_id)
+            try:
+                thread = await loader()
+            except BaseException as exc:
+                if self._trace_threads.get(trace_id) is fut:
+                    self._trace_threads.pop(trace_id, None)
+                    if explicit:
+                        self._clear_explicit_target_trace(trace_id)
+                if not fut.done():
+                    if isinstance(exc, asyncio.CancelledError):
+                        fut.cancel()
+                    else:
+                        fut.set_exception(exc)
+                        fut.exception()
+                raise
+            if not fut.done():
+                fut.set_result(thread)
+            loop.call_later(
+                self._cache_ttl_seconds,
+                self._expire_if_same,
+                self._trace_threads,
+                trace_id,
+                fut,
+            )
+            return thread
+        if explicit:
+            self._mark_explicit_target_trace(trace_id)
+        return await fut
+
+    def _thread_key(
+        self, span: ReadableSpan, merged_attrs: dict[str, Any] | None = None
+    ) -> str | None:
         """Resolve the application thread key, preserving explicit internal targets."""
-        resource = getattr(getattr(span, "resource", None), "attributes", {}) or {}
-        attrs = {**resource, **span.attributes}
-        if attrs.get("threadify.thread_id"):
+        trace_id = format(span.get_span_context().trace_id, "032x")
+        attrs = merged_attrs if merged_attrs is not None else self._merged_attrs(span)
+        if (
+            self._trimmed_attr(attrs, "threadify.thread_token")
+            or self._trimmed_attr(attrs, "threadify.thread_id")
+            or trace_id in self._explicit_target_traces
+        ):
             return None
         keys = ["threadify.thread_key"]
         if self._options.get("useWorkflowRunId", True):
@@ -349,8 +456,8 @@ class ThreadifySpanExporter(_SpanExporterBase):
                 return value
             if key == "threadify.thread_key":
                 raise ValueError("threadKey must be a non-empty string")
-        trace_id = format(span.get_span_context().trace_id, "032x")
-        return self._trace_references.get(trace_id)
+        ref_entry = self._trace_references.get(trace_id)
+        return ref_entry[1] if ref_entry is not None else None
 
     async def _get_or_resolve_thread(self, span: ReadableSpan, trace_id: str) -> Any:
         """Get or create a ThreadInstance for this trace."""
@@ -358,12 +465,26 @@ class ThreadifySpanExporter(_SpanExporterBase):
             return await self._resolve_thread(span, trace_id)
 
     async def _resolve_thread(self, span: ReadableSpan, trace_id: str) -> Any:
-        thread_key = self._thread_key(span)
+        attrs = self._merged_attrs(span)
+        thread_token = self._trimmed_attr(attrs, "threadify.thread_token")
+        explicit_thread_id = self._trimmed_attr(attrs, "threadify.thread_id")
+        if thread_token:
+
+            async def join_with_token() -> Any:
+                joined = await self._connection.join(token=thread_token)
+                if explicit_thread_id and joined.thread_id != explicit_thread_id:
+                    raise ValueError("threadify.thread_token conflicts with threadify.thread_id")
+                return joined
+
+            thread = await self._get_or_cache_trace_thread(
+                trace_id, join_with_token, explicit=True
+            )
+            if explicit_thread_id and thread.thread_id != explicit_thread_id:
+                raise ValueError("threadify.thread_token conflicts with threadify.thread_id")
+            return thread
+
+        thread_key = self._thread_key(span, attrs)
         if thread_key:
-            attrs = {
-                **(getattr(getattr(span, "resource", None), "attributes", {}) or {}),
-                **span.attributes,
-            }
             options = {
                 "label": attrs.get("threadify.label") or span.name,
                 "refs": {"otel_trace_id": trace_id},
@@ -383,60 +504,48 @@ class ThreadifySpanExporter(_SpanExporterBase):
                     else list(tags)
                 )
             thread = await self._connection.thread(thread_key, options)
-            if trace_id not in self._trace_references:
-                self._trace_references[trace_id] = thread_key
-                asyncio.get_running_loop().call_later(
-                    600, self._trace_references.pop, trace_id, None
-                )
+            self._remember_trace_reference(trace_id, thread_key)
             return thread
-        if trace_id not in self._trace_threads:
-            fut: asyncio.Future[Any] = asyncio.get_event_loop().create_future()
-            self._trace_threads[trace_id] = fut
 
-            try:
-                existing_thread_id = (
-                    {
-                        **(getattr(getattr(span, "resource", None), "attributes", {}) or {}),
-                        **span.attributes,
-                    }
-                ).get("threadify.thread_id")
-                if existing_thread_id:
-                    role = self._span_attr(span, "threadify.role") or "participant"
-                    thread = await self._connection.join(existing_thread_id, role)
-                else:
-                    contract_name = self._span_attr(span, "threadify.contract")
-                    label = self._span_attr(span, "threadify.label") or span.name
-                    service_name = (
-                        self._span_attr(span, "threadify.service") or self._connection.service_name
-                    )
-                    role = self._span_attr(span, "threadify.role") or "participant"
+        async def join_or_start() -> Any:
+            if explicit_thread_id:
+                role = self._span_attr(span, "threadify.role") or "participant"
+                return await self._connection.join(explicit_thread_id, role)
+            contract_name = self._span_attr(span, "threadify.contract")
+            label = self._span_attr(span, "threadify.label") or span.name
+            service_name = (
+                self._span_attr(span, "threadify.service") or self._connection.service_name
+            )
+            role = self._span_attr(span, "threadify.role") or "participant"
+            tags = self._span_attr_list(span, "threadify.tags")
+            # Trace-only ingestion has no application key. Keep its existing
+            # trace correlation without creating a synthetic threadKey.
+            return await self._connection.start(
+                label=label,
+                contract_name=contract_name or "",
+                service_name=service_name,
+                tags=tags,
+                role=role,
+                refs={"otel_trace_id": trace_id},
+            )
 
-                    tags = self._span_attr_list(span, "threadify.tags")
-                    # Trace-only ingestion has no application key. Keep its existing
-                    # trace correlation without creating a synthetic threadKey.
-                    thread = await self._connection.start(
-                        label=label,
-                        contract_name=contract_name or "",
-                        service_name=service_name,
-                        tags=tags,
-                        role=role,
-                        refs={"otel_trace_id": trace_id},
-                    )
-                fut.set_result(thread)
-            except Exception as exc:
-                self._trace_threads.pop(trace_id, None)
-                fut.set_exception(exc)
-                return await fut
-
-            # Memory-leak safety: remove after 10 minutes
-            asyncio.get_event_loop().call_later(600, self._trace_threads.pop, trace_id, None)
-
-        thread = await self._trace_threads[trace_id]
+        was_cached = trace_id in self._trace_threads
+        thread = await self._get_or_cache_trace_thread(
+            trace_id, join_or_start, explicit=bool(explicit_thread_id)
+        )
+        if (
+            was_cached
+            and explicit_thread_id
+            and thread.thread_id
+            and thread.thread_id != explicit_thread_id
+        ):
+            raise ValueError(
+                "threadify.thread_id conflicts with the thread already bound to this trace"
+            )
         # A restarted exporter may first receive a span with only its trace ID.
         # Recover the persisted key so this root cannot finish a shared session.
-        if thread.thread_key and trace_id not in self._trace_references:
-            self._trace_references[trace_id] = thread.thread_key
-            asyncio.get_running_loop().call_later(600, self._trace_references.pop, trace_id, None)
+        if thread.thread_key:
+            self._remember_trace_reference(trace_id, thread.thread_key)
         return thread
 
     def _should_drop(self, name: str) -> bool:

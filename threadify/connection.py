@@ -24,9 +24,11 @@ from threadify.models import (
     ACTION_SUBSCRIBE,
     ACTION_UNSUBSCRIBE,
     DEFAULT_PROCESSED_MAX_SIZE,
+    ERROR_INVITE_REQUIRED,
     FIELD_ACCESS_LEVEL,
     FIELD_ACK_TOKEN,
     FIELD_ACTION,
+    FIELD_CODE,
     FIELD_CONTRACT_NAME,
     FIELD_EVENT_TYPES,
     FIELD_FINISHED_AT,
@@ -590,7 +592,14 @@ class Connection:
         token: str | None = None,
         thread_id: str | None = None,
     ) -> ThreadInstance:
+        """Join an existing thread using an invite token (standard across teams)
+        or by ``thread_id`` (same-team services only).
+
+        Cross-team joins using a plain ``thread_id`` without an invite token
+        raise :class:`ThreadifyError` with ``code == "invite_required"``.
+        """
         from threadify.thread import ThreadInstance
+        from threadify.waiting import ThreadifyError
 
         if not self._connected:
             raise ConnectionError("Not connected. Call Threadify.connect() first.")
@@ -620,25 +629,63 @@ class Connection:
         else:
             raise ValueError("provide token, thread_id+role, or token_or_thread_id")
 
-        await self._send(msg)
+        try:
+            resp = await self._request(msg)
+        except ThreadifyError as exc:
+            resp = getattr(exc, "response", None)
+            if isinstance(resp, dict):
+                code = resp.get(FIELD_CODE) or ""
+                raw_message = resp.get(FIELD_MESSAGE) or ""
+                if code == ERROR_INVITE_REQUIRED:
+                    if not raw_message:
+                        message = "Joining another team's thread requires an invite token"
+                    elif "invite" not in raw_message.lower():
+                        message = (
+                            f"{raw_message} (joining another team's thread requires an invite token)"
+                        )
+                    else:
+                        message = raw_message
+                else:
+                    message = raw_message or "failed to join thread"
+                raise ThreadifyError(
+                    code=code or exc.code,
+                    message=message,
+                    request_id=getattr(exc, "request_id", None),
+                    response=resp,
+                ) from exc
+            raise
 
-        resp = await self._wait_response(lambda m: m.get(FIELD_ACTION) == ACTION_JOIN_THREAD)
-
-        if resp.get(FIELD_STATUS) != STATUS_SUCCESS:
-            raise RuntimeError(resp.get(FIELD_MESSAGE, "failed to join thread"))
-
-        thread_id = resp[FIELD_THREAD_ID]
+        joined_thread_id = resp[FIELD_THREAD_ID]
         thread_role = resp.get(FIELD_ROLE, "")
-        thread = ThreadInstance(
-            self,
-            thread_id,
-            resp.get("contractId", ""),
-            thread_role,
-            resp.get(FIELD_ACCESS_LEVEL, ""),
-            None,
-        )
-        self._threads[thread_id] = thread
-        self._logger.debug(f"Joined thread: {thread_id}, Role: {thread_role}")
+        thread = self._threads.get(joined_thread_id)
+        if thread is None:
+            thread = ThreadInstance(
+                self,
+                joined_thread_id,
+                resp.get("contractId", ""),
+                thread_role,
+                resp.get(FIELD_ACCESS_LEVEL, ""),
+                dict(resp.get("refs") or {}) or None,
+            )
+            self._threads[joined_thread_id] = thread
+        else:
+            if "contractId" in resp:
+                thread.contract_id = resp.get("contractId") or ""
+            if FIELD_ROLE in resp:
+                thread.role = thread_role
+            if FIELD_ACCESS_LEVEL in resp:
+                thread.access_level = resp.get(FIELD_ACCESS_LEVEL, "")
+            if resp.get("refs"):
+                thread.refs = dict(resp["refs"])
+        if resp.get("contractName"):
+            thread.contract_name = resp["contractName"]
+        if "contractVersion" in resp:
+            thread.contract_version = resp["contractVersion"]
+        if resp.get("label"):
+            thread.label = resp["label"]
+        if resp.get("threadKey"):
+            thread.thread_key = resp["threadKey"]
+        self._logger.debug(f"Joined thread: {joined_thread_id}, Role: {thread_role}")
         return thread
 
     async def close(self, timeout: float = 5.0) -> None:

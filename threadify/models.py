@@ -34,6 +34,7 @@ ACTION_HEARTBEAT = "heartbeat"
 # Protocol fields
 FIELD_ACTION = "action"
 FIELD_STATUS = "status"
+FIELD_CODE = "code"
 FIELD_MESSAGE = "message"
 FIELD_API_KEY = "apiKey"
 FIELD_SERVICE_NAME = "serviceName"
@@ -91,6 +92,9 @@ STATUS_COMPLETED = "completed"
 SEVERITY_INFO = "info"
 SEVERITY_WARNING = "warning"
 SEVERITY_CRITICAL = "critical"
+
+# Protocol error codes
+ERROR_INVITE_REQUIRED = "invite_required"
 
 
 # --- Enums ---

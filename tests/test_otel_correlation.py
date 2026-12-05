@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -145,6 +146,159 @@ class CorrelationTests(unittest.IsolatedAsyncioTestCase):
         conn.thread.assert_not_awaited()
         conn.start.assert_not_awaited()
         thread.complete.assert_not_awaited()
+
+    async def test_thread_token_joins_by_token_skips_key_and_autocomplete(self):
+        exporter, conn, thread = self.fixture()
+        token = "eyJhbGciOiJIUzI1NiJ9.eyJ0aHJlYWRJZCI6InQtMSJ9.sig"
+        self.assertIsNone(
+            exporter._thread_key(
+                span({"threadify.thread_token": token, "workflow.run_id": "run"})
+            )
+        )
+        self.assertIsNone(
+            exporter._thread_key(
+                span({"workflow.run_id": "run"}, resource={"threadify.thread_token": token})
+            )
+        )
+
+        await exporter._do_process_span(
+            span(
+                {
+                    "threadify.thread_token": f"  {token}  ",
+                    "threadify.thread_id": "thread-id",
+                    "threadify.thread_key": "should-not-use-key",
+                    "custom.attr": "ok",
+                }
+            )
+        )
+        conn.join.assert_awaited_once_with(token=token)
+        conn.thread.assert_not_awaited()
+        conn.start.assert_not_awaited()
+        thread.complete.assert_not_awaited()
+        thread.close.assert_not_awaited()
+        step_ctx = thread.step.return_value.add_context.call_args.args[0]
+        self.assertNotIn("threadify.thread_token", step_ctx)
+        self.assertEqual(step_ctx["custom.attr"], "ok")
+
+        # Resource-level threadify.thread_token also joins by token and skips auto-complete.
+        await exporter._do_process_span(
+            span({}, trace=9, resource={"threadify.thread_token": f" {token}\n"})
+        )
+        self.assertEqual(conn.join.await_count, 2)
+        self.assertEqual(conn.join.await_args.kwargs, {"token": token})
+        thread.complete.assert_not_awaited()
+
+    async def test_root_span_without_token_on_token_or_id_joined_trace_never_completes(self):
+        exporter, conn, thread = self.fixture()
+        token = "eyJhbGciOiJIUzI1NiJ9.eyJ0aHJlYWRJZCI6InQtMSJ9.sig"
+
+        child_token = span({"threadify.thread_token": token}, trace=11)
+        child_token.parent = SimpleNamespace(span_id=99)
+        root_after_token = span({}, trace=11)
+        await exporter._do_process_span(child_token)
+        await exporter._do_process_span(root_after_token)
+        conn.join.assert_awaited_once_with(token=token)
+        thread.complete.assert_not_awaited()
+        thread.close.assert_not_awaited()
+
+        child_id = span({"threadify.thread_id": "thread-id"}, trace=12)
+        child_id.parent = SimpleNamespace(span_id=99)
+        root_after_id = span({}, trace=12)
+        await exporter._do_process_span(child_id)
+        await exporter._do_process_span(root_after_id)
+        thread.complete.assert_not_awaited()
+        thread.close.assert_not_awaited()
+
+    async def test_conflicting_thread_token_and_thread_id_rejects_without_poisoning_cache(self):
+        exporter, conn, _ = self.fixture()
+        token = "eyJhbGciOiJIUzI1NiJ9.eyJ0aHJlYWRJZCI6InQtMSJ9.sig"
+        trace_num = 13
+        trace_hex = format(trace_num, "032x")
+
+        with self.assertRaisesRegex(
+            ValueError, r"threadify\.thread_token conflicts with threadify\.thread_id"
+        ):
+            await exporter._do_process_span(
+                span(
+                    {"threadify.thread_token": token, "threadify.thread_id": "other-thread"},
+                    trace=trace_num,
+                )
+            )
+        self.assertNotIn(trace_hex, exporter._trace_threads)
+        self.assertNotIn(trace_hex, exporter._explicit_target_traces)
+
+        # Retry without mismatch succeeds.
+        await exporter._do_process_span(
+            span({"threadify.thread_token": token}, trace=trace_num)
+        )
+        self.assertEqual(conn.join.await_count, 2)
+
+    async def test_cancelled_join_cleans_pending_future_and_avoids_deadlock(self):
+        exporter, conn, thread = self.fixture()
+        started = asyncio.Event()
+        gate = asyncio.Event()
+
+        async def blocked_join(*args, **kwargs):
+            started.set()
+            await gate.wait()
+            return thread
+
+        conn.join.side_effect = blocked_join
+        trace_num = 14
+        trace_hex = format(trace_num, "032x")
+
+        task1 = asyncio.create_task(
+            exporter._resolve_thread(span({"threadify.thread_token": "tok"}, trace=trace_num), trace_hex)
+        )
+        await started.wait()
+        # A second waiter attaches to the in-flight future before task1 is cancelled.
+        task2 = asyncio.create_task(
+            exporter._resolve_thread(span({"threadify.thread_token": "tok"}, trace=trace_num), trace_hex)
+        )
+        await asyncio.sleep(0)
+
+        task1.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task1
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task2, timeout=1.0)
+
+        self.assertNotIn(trace_hex, exporter._trace_threads)
+        self.assertNotIn(trace_hex, exporter._explicit_target_traces)
+
+        # Subsequent span resolves cleanly once join succeeds.
+        conn.join.side_effect = None
+        conn.join.return_value = thread
+        resolved = await exporter._resolve_thread(
+            span({"threadify.thread_token": "tok"}, trace=trace_num), trace_hex
+        )
+        self.assertIs(resolved, thread)
+
+    async def test_ttl_expiry_preserves_refreshed_entries(self):
+        exporter, _, thread = self.fixture()
+        exporter._cache_ttl_seconds = 0.05
+        trace_hex = "a" * 32
+
+        async def load_first():
+            return thread
+
+        await exporter._get_or_cache_trace_thread(trace_hex, load_first, explicit=True)
+        await asyncio.sleep(0.03)
+        # Replace with a refreshed entry before the first timer fires.
+        exporter._trace_threads.pop(trace_hex, None)
+        refreshed = Mock(thread_id="refreshed", thread_key=None, contract_id="", contract_name="")
+
+        async def load_second():
+            return refreshed
+
+        await exporter._get_or_cache_trace_thread(trace_hex, load_second, explicit=True)
+        await asyncio.sleep(0.03)
+        # First timer has fired at t=0.05s, but refreshed entry (expires at t=0.08s) must remain.
+        self.assertIn(trace_hex, exporter._trace_threads)
+        self.assertIn(trace_hex, exporter._explicit_target_traces)
+        await asyncio.sleep(0.04)
+        self.assertNotIn(trace_hex, exporter._trace_threads)
+        self.assertNotIn(trace_hex, exporter._explicit_target_traces)
 
     async def test_trace_only_compatibility_still_uses_trace_correlation(self):
         exporter, conn, thread = self.fixture()

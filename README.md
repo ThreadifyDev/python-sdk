@@ -116,20 +116,21 @@ conn = await Threadify.connect(
 
 ### Join options
 
-Use `Connection.join(...)` with keyword arguments:
+Use `Connection.join(...)` with an **invitation token** (standard across teams and external parties) or by **thread ID** (same team only):
 
-- `token=...`
-- `thread_id=...` and `role=...`
-
-Example:
+- **Invitation token (standard):** Mint a token with `await thread.invite_party(...)` or from Dashboard **Invite a team / party**, then pass `token=...`. Redeeming the token grants the encoded role/access level and attaches the joining service's team to the thread.
+- **Direct join by ID (same team only):** Pass `thread_id=...` and `role=...`. Only works when the caller belongs to a team already on the thread; calling `join(thread_id=...)` from another team raises `ThreadifyError` with `code == "invite_required"`.
 
 ```python
-thread = await conn.join(token="jwt-token")
-```
+from threadify import InviteOptions, Threadify
 
-Or:
+# 1. Standard: create an invitation token and join with it (cross-team or external)
+invitation = await owner_thread.invite_party(
+    InviteOptions(role="supplier", access_level=Threadify.FOR_PARTICIPANT, expires_in="24h")
+)
+thread = await other_conn.join(token=invitation.token)
 
-```python
+# 2. Same team only: direct join by thread_id (fails with invite_required across teams)
 thread = await conn.join(
     thread_id="thread-123",
     role="supplier",
@@ -139,8 +140,11 @@ thread = await conn.join(
 ### Create or resume a thread
 
 `await connection.thread(thread_key, options=None)` atomically creates or resumes
-an application-owned key within the tenant. Use a session, order, or process ID
-that your application already knows; you do not need to persist Threadify's
+an application-owned key within the authenticated company and caller's team.
+Keys are scoped **per team** (the `Default` team keeps the legacy unscoped
+derivation; non-default teams derive isolated IDs per team, so two different
+teams using the same key get separate threads). Use a session, order, or process
+ID that your application already knows; you do not need to persist Threadify's
 internal `thread_id` between requests.
 
 ```python
@@ -255,8 +259,11 @@ with tracer.start_as_current_span("tool_call", attributes={
     pass  # Perform the instrumented operation.
 ```
 
-The exporter resolves `threadify.thread_key` using the same create-or-resume
-operation as `connection.thread()`. Omit the contract on later spans; the stored
+The exporter resolves `threadify.thread_key` using the same per-team
+create-or-resume operation as `connection.thread()`. To attach spans from
+another team to an existing thread, set `threadify.thread_token` with a signed
+invitation token (`threadify.thread_id` is same-team only and fails with
+`invite_required` across teams). Omit the contract on later spans; the stored
 contract version is loaded automatically. Shared root spans keep the session open.
 See [OTel correlation](OTEL_CORRELATION.md) for identity precedence and completion.
 
