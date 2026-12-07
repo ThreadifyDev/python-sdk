@@ -31,9 +31,9 @@ async def main():
         else:
             thread = await conn.thread(f"parity:{os.environ['THREADIFY_PARITY_ID']}")
             assert thread.thread_id == os.environ["THREADIFY_THREAD_ID"]
-            validation = await thread.wait_for_validation("charge", os.environ["THREADIFY_STEP_ID"])
+            validation = await thread.wait_for("charge", step_id=os.environ["THREADIFY_STEP_ID"])
             assert validation.decision == "passed"
-            await thread.wait_for("finish")
+            await thread.can("finish")
             result = await thread.step("finish").success("delivered", wait_for=True)
             assert result.validation.decision == "passed"
             for _ in range(100):

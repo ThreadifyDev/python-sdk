@@ -288,40 +288,40 @@ python3 -m pytest
 ```
 
 
-## Contract coordination (0.3)
+## Check before acting, wait for what happened
 
 ```python
 from threadify import Threadify, WaitOptions, ThreadifyError
 
 connection = await Threadify.connect("https://threadify.example.com", api_key, service_name="payments")
-threads = await connection.get_threads_by_ref({"order_id": "ORD-1001"}, status="active", limit=25)
 thread = await connection.thread("order:ORD-1001")
-paths = await thread.next()  # Unranked possible Contract paths.
-eligibility = await thread.can(action="charge")
-if not eligibility.allowed:
-    raise RuntimeError(eligibility.reason)
-advice = await thread.should(action="charge")  # Optional; never grants execution.
-grant = await thread.wait_for("charge", WaitOptions(timeout=15))
+
+# Looking forward: may this step run next? Runs the rulebook's `before` rules with
+# the data the step will carry, and reserves the step for this caller.
+grant = await thread.can("charge", WaitOptions(timeout=15), context={"amount": 42})
 # Execute the permitted business operation here.
 result = await thread.step("charge").add_context({"amount": 42}).success("charged", wait_for=True, timeout=15)
 assert result.validation.decision == "passed"
-# Resume validation of exactly this event if a previous caller stopped waiting.
-await thread.wait_for_validation("charge", result.step_id)
+
+# Looking back: wait until a step has happened and been judged correct
+# (it succeeded and every rule on it passed), from this service or another.
+await thread.wait_for("funds_settled", WaitOptions(timeout=30))
+# Or wait on one exact event, e.g. after a report wait timed out.
+await thread.wait_for("charge", step_id=result.step_id)
 ```
 
-`wait_for()` now asks the Engine for a permission grant, carrying an invocation
-ID into the subsequent step report and its default idempotency key. It sends one
-request and waits for a final correlated response. The old notification-only
-helper is named `wait_for_notification()`; it does not authorize execution.
-`can()`, `should()`, and `next()` are read-only GraphQL decisions. `next()`
-returns multiple paths without ranking them; `wait_for()` makes the atomic
-claim before a guarded side effect.
+`can()` raises `ThreadifyError` with `THREADIFY_PERMISSION_DENIED` when a rule
+says no. On "allowed", the invocation ID is carried into the next report of that
+step and its default idempotency key, which uses up the reservation; another
+caller's `can()` for the same step waits until then. `wait_for()` raises
+`THREADIFY_VALIDATION_VIOLATED`, `THREADIFY_STEP_FAILED` or
+`THREADIFY_VALIDATION_UNAVAILABLE` when the step isn't correct. Each call sends
+one request and waits for a final correlated response. The notification-based
+helper is `wait_for_notification()`.
 
 Timeouts are in **seconds**, at most 300. Cancelling the Python task or reaching
 its timeout cancels the remote wait. Before reporting a granted operation, use
-`await grant.cancel()` if you decide not to execute it. Cancellation does not
-restore consumed fresh prerequisites; another invocation may need a new
-successful predecessor. A disconnect rejects
+`await grant.cancel()` if you decide not to execute it. A disconnect rejects
 pending requests immediately. No write is automatically retried; timeout errors
 retain `invocation_id`, `idempotency_key`, or `step_id` where available for recovery.
 A submitted event can still be persisted after its caller times out.

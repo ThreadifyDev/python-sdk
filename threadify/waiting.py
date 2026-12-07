@@ -1,4 +1,4 @@
-"""Correlated Engine permission and validation protocol (timeouts in seconds)."""
+"""Correlated Engine protocol for `can` (looking forward) and `wait_for` (looking back). Timeouts in seconds."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ class PermissionGrant(WaitResult):
     async def cancel(self) -> WaitResult:
         response = await self._thread._conn._request(
             {
-                "action": "waitFor",
+                "action": "can",
                 "threadId": self.thread_id,
                 "stepName": self.step_name,
                 "invocationId": self.invocation_id,
@@ -130,27 +130,48 @@ def checked_validation(response: dict[str, Any] | None, step_id: str) -> WaitRes
         raise
 
 
-async def wait_for_permission(
-    thread: Any, step_name: str, options: WaitOptions | None
+def checked_outcome(response: dict[str, Any] | None) -> WaitResult:
+    """A step is correct only when it succeeded and every rule on it passed."""
+    result = checked_result(response)
+    if result.decision == "passed":
+        return result
+    if result.decision == "violated":
+        code, message = "THREADIFY_VALIDATION_VIOLATED", "Step broke a rule"
+    elif result.decision == "failed":
+        code, message = "THREADIFY_STEP_FAILED", "Step failed"
+    else:
+        code, message = "THREADIFY_VALIDATION_UNAVAILABLE", "Validation unavailable"
+    raise ThreadifyError(
+        code, result.message or message, validation=result, step_id=result.step_id
+    )
+
+
+async def request_permission(
+    thread: Any,
+    step_name: str,
+    options: WaitOptions | None,
+    context: dict[str, Any] | None = None,
 ) -> PermissionGrant:
     require_non_empty("step_name", step_name)
+    if context is not None and not isinstance(context, dict):
+        raise TypeError("context must be a JSON object")
     options = options or WaitOptions(timeout=10)
     validate_timeout(options.timeout)
     invocation_id = options.invocation_id or str(uuid4())
     if not isinstance(invocation_id, str) or not invocation_id.strip():
         raise ValueError("invocation_id must be a non-empty string")
+    message: dict[str, Any] = {
+        "action": "can",
+        "threadId": thread.thread_id,
+        "stepName": step_name,
+        "invocationId": invocation_id,
+        "await": True,
+        "timeoutMs": math.ceil(options.timeout * 1000),
+    }
+    if context:
+        message["context"] = context
     try:
-        response = await thread._conn._request(
-            {
-                "action": "waitFor",
-                "threadId": thread.thread_id,
-                "stepName": step_name,
-                "invocationId": invocation_id,
-                "await": True,
-                "timeoutMs": math.ceil(options.timeout * 1000),
-            },
-            options.timeout,
-        )
+        response = await thread._conn._request(message, options.timeout)
         result = checked_result(response)
         if result.decision != "allowed":
             raise ThreadifyError(
@@ -171,28 +192,36 @@ async def wait_for_permission(
         raise
 
 
-async def wait_for_validation(
-    thread: Any, step_name: str, step_id: str, options: WaitOptions | None
+async def wait_for_step(
+    thread: Any, step_name: str, options: WaitOptions | None, step_id: str | None = None
 ) -> WaitResult:
     require_non_empty("step_name", step_name)
-    require_non_empty("step_id", step_id)
+    if step_id is not None:
+        require_non_empty("step_id", step_id)
     timeout = options.timeout if options else 10
     validate_timeout(timeout)
+    message: dict[str, Any] = {
+        "action": "waitFor",
+        "threadId": thread.thread_id,
+        "stepName": step_name,
+        "await": True,
+        "timeoutMs": math.ceil(timeout * 1000),
+    }
+    if step_id:
+        message["stepId"] = step_id
     try:
-        response = await thread._conn._request(
-            {
-                "action": "waitFor",
-                "threadId": thread.thread_id,
-                "stepName": step_name,
-                "stepId": step_id,
-                "await": True,
-                "timeoutMs": math.ceil(timeout * 1000),
-            },
-            timeout,
-        )
-        return checked_validation(response, step_id)
+        response = await thread._conn._request(message, timeout)
+        if step_id and isinstance(response, dict) and response.get("decision") not in (
+            None, "pending", "timed_out", "cancelled"
+        ) and response.get("stepId") != step_id:
+            raise ThreadifyError(
+                "THREADIFY_INVALID_WAIT_RESPONSE", "Engine returned a different event"
+            )
+        return checked_outcome(response)
     except Exception as exc:
-        exc.step_id = step_id
+        exc.step_name = step_name
+        if step_id and not getattr(exc, "step_id", ""):
+            exc.step_id = step_id
         raise
 
 

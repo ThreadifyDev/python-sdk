@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+### Changed (breaking)
+
+- `thread.can(step_name, options=None, *, context=None)` now asks permission
+  before a side effect. It runs the rulebook's `before` rules with `context` and,
+  when allowed, reserves the step for this invocation until it's reported or
+  `grant.cancel()` is called. This is what `thread.wait_for(step_name)` used to
+  do. The old read-only `can(action=..., goal=...)` is gone.
+- `thread.wait_for(step_name, options=None, *, step_id=None)` now looks back: it
+  returns once the latest report of the step (or the exact `step_id` event)
+  succeeded and every rule on it passed, and raises `ThreadifyError` with
+  `THREADIFY_VALIDATION_VIOLATED`, the new `THREADIFY_STEP_FAILED`, or
+  `THREADIFY_VALIDATION_UNAVAILABLE` otherwise.
+
+### Removed
+
+- `thread.should()`, `thread.next()`, `thread.wait_for_validation()` and the
+  `CanDecision`, `ShouldDecision`, `NextDecision` and `NextPath` types. Use
+  `thread.wait_for(step_name, step_id=...)` in place of `wait_for_validation`.
+
+Needs an Engine that supports the `can` action and looking-back `waitFor`.
+
 ## [0.6.0] - 2026-12-05
 
 ### Added

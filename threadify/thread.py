@@ -133,54 +133,42 @@ class ThreadInstance:
             expires_at=resp.get(FIELD_EXPIRES_AT, ""),
         )
 
-    async def wait_for(self, step_name: str, options: WaitOptions | None = None):
-        """Wait for Engine permission to execute one contract step invocation."""
-        from threadify.waiting import wait_for_permission
-
-        return await wait_for_permission(self, step_name, options)
-
     async def can(
         self,
+        step_name: str,
+        options: WaitOptions | None = None,
         *,
-        action: str | None = None,
-        goal: str | None = None,
-        context: dict[str, str | int | float | bool] | None = None,
+        context: dict[str, Any] | None = None,
     ):
-        """Check Contract eligibility without claiming execution."""
-        from threadify.decisions import CAN_QUERY, CanDecision, candidate_variables
+        """Ask whether this step may run next.
 
-        variables = candidate_variables(action, goal)
-        if context is not None and not isinstance(context, dict):
-            raise TypeError("context must be a JSON object")
-        variables.update({"threadId": self.thread_id, "context": context})
-        data = await self._conn._get_data_retriever()._client.query(CAN_QUERY, variables)
-        return CanDecision.from_payload(data["can"])
+        The Engine runs the rulebook's ``before`` rules with ``context`` (the data
+        the step will be reported with). When they allow it, the step is reserved
+        for this invocation until it's reported or ``grant.cancel()`` is called.
+        Raises ``ThreadifyError`` with code ``THREADIFY_PERMISSION_DENIED`` otherwise.
+        """
+        from threadify.waiting import request_permission
 
-    async def should(self, *, action: str | None = None, goal: str | None = None):
-        """Get classifier advice about a candidate; this is not permission."""
-        from threadify.decisions import SHOULD_QUERY, ShouldDecision, candidate_variables
+        return await request_permission(self, step_name, options, context)
 
-        variables = candidate_variables(action, goal)
-        variables["threadId"] = self.thread_id
-        data = await self._conn._get_data_retriever()._client.query(SHOULD_QUERY, variables)
-        return ShouldDecision.from_payload(data["should"])
-
-    async def next(self):
-        """List bounded Contract-valid paths from the current Thread state."""
-        from threadify.decisions import NEXT_QUERY, NextDecision
-
-        data = await self._conn._get_data_retriever()._client.query(
-            NEXT_QUERY, {"threadId": self.thread_id}
-        )
-        return NextDecision.from_payload(data["next"])
-
-    async def wait_for_validation(
-        self, step_name: str, step_id: str, options: WaitOptions | None = None
+    async def wait_for(
+        self,
+        step_name: str,
+        options: WaitOptions | None = None,
+        *,
+        step_id: str | None = None,
     ):
-        """Wait for validation of the exact previously acknowledged event."""
-        from threadify.waiting import wait_for_validation
+        """Wait until a step has happened and been judged correct.
 
-        return await wait_for_validation(self, step_name, step_id, options)
+        Correct means it succeeded and every rule on it passed. Without
+        ``step_id`` this waits on the latest report of ``step_name`` from any
+        service; with it, on that exact event. Raises ``ThreadifyError`` with
+        ``THREADIFY_VALIDATION_VIOLATED``, ``THREADIFY_STEP_FAILED`` or
+        ``THREADIFY_VALIDATION_UNAVAILABLE`` when the step isn't correct.
+        """
+        from threadify.waiting import wait_for_step
+
+        return await wait_for_step(self, step_name, options, step_id)
 
     async def wait_for_notification(
         self,

@@ -108,11 +108,11 @@ def test_ref_map_and_filters():
 async def test_permission_report_and_exact_validation_preserve_times():
     ws, conn, thread = connected()
     try:
-        waiting = asyncio.create_task(thread.wait_for("charge"))
+        waiting = asyncio.create_task(thread.can("charge"))
         req = await ws.sent.get()
         assert req["await"] and req["timeoutMs"] == 10000
         # Neither a different request nor an uncorrelated legacy response can grant permission.
-        await ws.incoming.put({"action": "waitFor", "status": "success", "decision": "allowed"})
+        await ws.incoming.put({"action": "can", "status": "success", "decision": "allowed"})
         await ws.reply({**req, "requestId": "wrong"}, decision="allowed")
         await asyncio.sleep(0)
         assert not waiting.done()
@@ -140,8 +140,8 @@ async def test_permission_report_and_exact_validation_preserve_times():
 async def test_concurrent_waits_can_finish_out_of_order():
     ws, conn, thread = connected()
     try:
-        first = asyncio.create_task(thread.wait_for("first"))
-        second = asyncio.create_task(thread.wait_for("second"))
+        first = asyncio.create_task(thread.can("first"))
+        second = asyncio.create_task(thread.can("second"))
         req1, req2 = await ws.sent.get(), await ws.sent.get()
         await ws.reply(req2, decision="allowed", invocationId=req2["invocationId"])
         assert (await second).step_name == "second"
@@ -156,7 +156,7 @@ async def test_concurrent_waits_can_finish_out_of_order():
 async def test_timeout_cancellation_and_disconnect_clear_waiters():
     ws, conn, thread = connected()
     try:
-        pending = asyncio.create_task(thread.wait_for("blocked", WaitOptions(timeout=0.02)))
+        pending = asyncio.create_task(thread.can("blocked", WaitOptions(timeout=0.02)))
         req = await ws.sent.get()
         with pytest.raises(ThreadifyError) as error:
             await pending
@@ -164,14 +164,14 @@ async def test_timeout_cancellation_and_disconnect_clear_waiters():
         assert error.value.invocation_id == req["invocationId"]
         assert (await ws.sent.get())["targetRequestId"] == req["requestId"]
         assert not conn._requests
-        pending = asyncio.create_task(thread.wait_for("blocked"))
+        pending = asyncio.create_task(thread.can("blocked"))
         req = await ws.sent.get()
         pending.cancel()
         with pytest.raises(asyncio.CancelledError):
             await pending
         assert (await ws.sent.get())["targetRequestId"] == req["requestId"]
         assert not conn._requests
-        pending = asyncio.create_task(thread.wait_for("blocked"))
+        pending = asyncio.create_task(thread.can("blocked"))
         await ws.sent.get()
         legacy = asyncio.create_task(conn._wait_response(lambda _: False))
         await ws.close()
@@ -190,12 +190,13 @@ async def test_timeout_cancellation_and_disconnect_clear_waiters():
         ({"decision": "passed", "stepId": "wrong"}, "THREADIFY_INVALID_WAIT_RESPONSE"),
         ({"decision": "violated", "stepId": "event-1"}, "THREADIFY_VALIDATION_VIOLATED"),
         ({"decision": "unvalidated", "stepId": "event-1"}, "THREADIFY_VALIDATION_UNAVAILABLE"),
+        ({"decision": "failed", "stepId": "event-1"}, "THREADIFY_STEP_FAILED"),
     ],
 )
 async def test_validation_rejects_nonfinal_or_wrong_result(response, code):
     ws, conn, thread = connected()
     try:
-        pending = asyncio.create_task(thread.wait_for_validation("charge", "event-1"))
+        pending = asyncio.create_task(thread.wait_for("charge", step_id="event-1"))
         req = await ws.sent.get()
         await ws.reply(req, **response)
         with pytest.raises(ThreadifyError) as error:
@@ -210,7 +211,7 @@ async def test_validation_rejects_nonfinal_or_wrong_result(response, code):
 async def test_wrong_invocation_and_duplicate_report_do_not_grant_success():
     ws, conn, thread = connected()
     try:
-        pending = asyncio.create_task(thread.wait_for("charge"))
+        pending = asyncio.create_task(thread.can("charge"))
         req = await ws.sent.get()
         await ws.reply(req, decision="allowed", invocationId="other")
         with pytest.raises(ThreadifyError, match="different invocation"):
@@ -230,7 +231,7 @@ async def test_wrong_invocation_and_duplicate_report_do_not_grant_success():
 async def test_grant_cancel_releases_permission():
     ws, conn, thread = connected()
     try:
-        pending = asyncio.create_task(thread.wait_for("charge"))
+        pending = asyncio.create_task(thread.can("charge"))
         req = await ws.sent.get()
         await ws.reply(req, decision="allowed", invocationId=req["invocationId"])
         grant = await pending
@@ -240,6 +241,66 @@ async def test_grant_cancel_releases_permission():
         await ws.reply(req, decision="cancelled", invocationId=grant.invocation_id)
         assert (await pending).decision == "cancelled"
         assert "charge" not in thread._invocation_grants
+    finally:
+        await cleanup(ws, conn)
+
+
+@pytest.mark.asyncio
+async def test_can_sends_context_and_cancels_on_can_action():
+    ws, conn, thread = connected()
+    try:
+        pending = asyncio.create_task(thread.can("issue_refund", context={"amount": 250}))
+        req = await ws.sent.get()
+        assert req["action"] == "can" and req["context"] == {"amount": 250} and req["await"]
+        await ws.reply(req, decision="allowed", invocationId=req["invocationId"])
+        grant = await pending
+        pending = asyncio.create_task(grant.cancel())
+        cancel = await ws.sent.get()
+        assert cancel["action"] == "can" and cancel["cancel"] is True
+        assert "context" not in cancel
+        await ws.reply(cancel, decision="cancelled", invocationId=grant.invocation_id)
+        await pending
+        with pytest.raises(TypeError):
+            await thread.can("issue_refund", context=[1])
+    finally:
+        await cleanup(ws, conn)
+
+
+@pytest.mark.asyncio
+async def test_wait_for_looks_back_at_latest_report():
+    ws, conn, thread = connected()
+    try:
+        pending = asyncio.create_task(thread.wait_for("funds_settled"))
+        req = await ws.sent.get()
+        assert req["action"] == "waitFor" and req["stepName"] == "funds_settled"
+        assert "stepId" not in req and "invocationId" not in req and req["await"]
+        await ws.reply(req, decision="passed", stepId="event-9", stepName="funds_settled")
+        result = await pending
+        assert result.step_id == "event-9" and result.decision == "passed"
+        assert not thread._invocation_grants
+    finally:
+        await cleanup(ws, conn)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "decision,code",
+    [
+        ("violated", "THREADIFY_VALIDATION_VIOLATED"),
+        ("failed", "THREADIFY_STEP_FAILED"),
+        ("unavailable", "THREADIFY_VALIDATION_UNAVAILABLE"),
+    ],
+)
+async def test_wait_for_rejects_incorrect_latest_step(decision, code):
+    ws, conn, thread = connected()
+    try:
+        pending = asyncio.create_task(thread.wait_for("funds_settled"))
+        req = await ws.sent.get()
+        await ws.reply(req, decision=decision, stepId="event-3")
+        with pytest.raises(ThreadifyError) as error:
+            await pending
+        assert error.value.code == code
+        assert error.value.step_id == "event-3" and error.value.step_name == "funds_settled"
     finally:
         await cleanup(ws, conn)
 
