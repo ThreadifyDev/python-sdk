@@ -337,23 +337,6 @@ class ThreadInstance:
         """Return the contract ID (or empty string)."""
         return self.contract_id
 
-    def create_span_exporter(self, options: dict[str, Any] | None = None) -> Any:
-        """Create an OpenTelemetry SpanExporter wired to this thread.
-
-        Args:
-            options: Optional configuration dict. Supported keys:
-                - ``refs``: list of attribute keys to map to Threadify refs.
-                - ``filters``: list of span-name patterns to drop. A trailing ``*``
-                  acts as a wildcard prefix match; otherwise an exact match is used.
-                  Example: ``["invoke_llm", "adk.before*", "llm.*"]``.
-
-        Returns:
-            A :class:`~threadify.otel_exporter.ThreadifySpanExporter` instance.
-        """
-        from threadify.otel_exporter import ThreadifySpanExporter
-
-        return ThreadifySpanExporter(self._conn, options or {})
-
     def _cleanup(self) -> None:
         """Cancel pending waits and unregister from connection."""
         for pw in self._pending_waits.values():

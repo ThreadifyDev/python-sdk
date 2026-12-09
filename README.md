@@ -219,59 +219,7 @@ This SDK follows [Semantic Versioning](https://semver.org/) and [Conventional Co
 
 ## OpenTelemetry Integration
 
-The Python SDK includes the OpenTelemetry SpanExporter in the core package. Use
-`BatchSpanProcessor`: synchronous `export()` waits for Engine acknowledgements
-on its worker thread and returns failure if any span fails or the deadline expires.
-It continues attempting unrelated spans in a failed batch and does not complete
-sessions from that batch. Calling synchronous export on the connection event
-loop is rejected to avoid a deadlock. Before closing that loop or the connection,
-run `await asyncio.to_thread(provider.shutdown)` to drain queued spans. Use
-`await asyncio.to_thread(provider.force_flush)` for an explicit flush.
-
-
-```python
-from opentelemetry import trace
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import BatchSpanProcessor
-from threadify import Threadify
-
-conn = await Threadify.connect("https://threadify.example.com", "api-key", service_name="checkout-service")
-
-# Create exporter
-exporter = conn.create_span_exporter(options={"refs": ["order.id", "customer.id"]})
-
-# Filter spans by name — exact match or prefix wildcard with *
-exporter = conn.create_span_exporter(options={
-    "refs": ["order.id", "customer.id"],
-    "filters": ["invoke_llm", "adk.before*", "llm.*"],
-})
-
-provider = TracerProvider()
-provider.add_span_processor(BatchSpanProcessor(exporter))
-trace.set_tracer_provider(provider)
-
-# Initialize before exporting spans when this session has a contract.
-await conn.thread("agent-session:123", {"contract": "agent_contract"})
-tracer = trace.get_tracer("agent")
-with tracer.start_as_current_span("tool_call", attributes={
-    "threadify.thread_key": "agent-session:123",
-}):
-    pass  # Perform the instrumented operation.
-```
-
-The exporter resolves `threadify.thread_key` using the same per-team
-create-or-resume operation as `connection.thread()`. To attach spans from
-another team to an existing thread, set `threadify.thread_token` with a signed
-invitation token (`threadify.thread_id` is same-team only and fails with
-`invite_required` across teams). Omit the contract on later spans; the stored
-contract version is loaded automatically. Shared root spans keep the session open.
-See [OTel correlation](OTEL_CORRELATION.md) for identity precedence and completion.
-
-**Filter patterns:**
-
-- `"invoke_llm"` — exact match
-- `"adk.before*"` — prefix wildcard, drops any span starting with `adk.before`
-- `"llm.*"` — prefix wildcard, drops any span starting with `llm.`
+OpenTelemetry ingestion is handled by the standalone [`threadify-otel`](https://docs.threadify.dev/opentelemetry) collector binary (`threadify otel install`). Set `threadify.step_name` and optional `threadify.thread_key` attributes on spans using the standard OpenTelemetry SDK and point your OTLP exporter at `threadify-otel`.
 
 ## Testing
 
@@ -332,12 +280,9 @@ is not a validation result. Normal non-waiting duplicate reports keep the existi
 `StepResult.duplicate` behavior. Contract definitions and Gherkin are enforced by
 the Engine; SDKs select the contract and role rather than parsing contracts.
 
-Install `threadify-sdk[otel]` to use the OTEL exporter. It preserves the recorded
-span start/end and span-event timestamps, including spans exported later.
-
 ## Package CI and publishing
 
-CI tests Python 3.10, 3.12, and 3.13, including OTEL and wait-protocol regressions.
+CI tests Python 3.10, 3.12, and 3.13, including wait-protocol regressions.
 The `pypi-publish.yml` workflow validates a matching `vX.Y.Z` tag, builds a wheel
 and source archive, checks metadata and wheel imports, then publishes using
 [PyPI Trusted Publishing](https://docs.pypi.org/trusted-publishers/using-a-publisher/).

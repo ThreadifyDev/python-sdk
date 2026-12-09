@@ -306,43 +306,6 @@ async def test_wait_for_rejects_incorrect_latest_step(decision, code):
 
 
 @pytest.mark.asyncio
-async def test_otel_exporter_uses_recorded_span_and_event_times():
-    from opentelemetry.sdk.trace import TracerProvider
-    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-
-    from threadify.otel_exporter import ThreadifySpanExporter
-
-    provider = TracerProvider()
-    spans = InMemorySpanExporter()
-    provider.add_span_processor(SimpleSpanProcessor(spans))
-    tracer = provider.get_tracer("parity")
-    with tracer.start_as_current_span("parent"):
-        span = tracer.start_span("db.select", start_time=1577836800000000000)
-        span.set_attribute("threadify.ref.order_id", "ORD-1001")
-        span.add_event("row", timestamp=1577836801000000000)
-        span.end(end_time=1577836803000000000)
-    recorded = spans.get_finished_spans()[0]
-    ws, conn, thread = connected()
-    try:
-        exporter = ThreadifySpanExporter(conn)
-        exporter._get_or_resolve_thread = AsyncMock(return_value=thread)
-        task = asyncio.create_task(exporter._do_process_span(recorded))
-        req = await ws.sent.get()
-        # OTEL's ordinary addRefs and event acknowledgements retain legacy routing.
-        await ws.incoming.put({"action": req["action"], "status": "success"})
-        event = await ws.sent.get()
-        assert event["startedAt"].startswith("2020-01-01T00:00:00")
-        assert event["finishedAt"].startswith("2020-01-01T00:00:03")
-        assert event["subSteps"][0]["recordedAt"].startswith("2020-01-01T00:00:01")
-        await ws.incoming.put({"action": event["action"], "status": "success"})
-        await task
-    finally:
-        await cleanup(ws, conn)
-        provider.shutdown()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "status,code",
     [

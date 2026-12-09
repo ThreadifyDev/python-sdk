@@ -31,12 +31,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-otel = ["opentelemetry-sdk>=1.20"]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
     "ruff>=0.3",
-    "opentelemetry-sdk>=1.20",
 ]
 
 [tool.pytest.ini_options]

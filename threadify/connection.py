@@ -939,23 +939,6 @@ class Connection:
     async def get_thread_chain(self, root_id: str, max_depth: int = 3) -> list[ArchivedThread]:
         return await self._get_data_retriever().get_thread_chain(root_id, max_depth)
 
-    def create_span_exporter(self, options: dict[str, Any] | None = None) -> Any:
-        """Create an OpenTelemetry SpanExporter wired to this connection.
-
-        Args:
-            options: Optional configuration dict. Supported keys:
-                - ``refs``: list of attribute keys to map to Threadify refs.
-                - ``filters``: list of span-name patterns to drop. A trailing ``*``
-                  acts as a wildcard prefix match; otherwise an exact match is used.
-                  Example: ``["invoke_llm", "adk.before*", "llm.*"]``.
-
-        Returns:
-            A :class:`~threadify.otel_exporter.ThreadifySpanExporter` instance.
-        """
-        from threadify.otel_exporter import ThreadifySpanExporter
-
-        return ThreadifySpanExporter(self, options or {})
-
     async def reconnect(self) -> None:
         """Resubscribe to all active subscriptions after a reconnection."""
         if not self._connected:
