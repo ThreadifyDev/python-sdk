@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import json
 import logging
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -37,6 +38,47 @@ def _require_otel() -> None:
             "OpenTelemetry is required for ThreadifySpanExporter. "
             "Install it: pip install opentelemetry-api opentelemetry-sdk"
         ) from exc
+
+
+def mark(
+    span: Any,
+    step_name: str,
+    thread_key: str | None = None,
+    context: Mapping[str, Any] | None = None,
+) -> Any:
+    """Mark an OpenTelemetry span as a Threadify step.
+
+    Sets ``threadify.step_name``, and optionally ``threadify.thread_key`` and
+    ``threadify.context.<k>`` attributes. Marked spans appear in
+    Connectors -> OpenTelemetry ticked by default.
+    """
+    if span is None or not hasattr(span, "set_attribute"):
+        return span
+    if not isinstance(step_name, str) or not step_name.strip():
+        raise ValueError("step_name must be a non-empty string")
+    span.set_attribute("threadify.step_name", step_name.strip())
+
+    if thread_key is not None:
+        if not isinstance(thread_key, str) or not thread_key.strip():
+            raise ValueError("thread_key must be a non-empty string")
+        key = thread_key.strip()
+        if len(key.encode("utf-8")) > 1024:
+            raise ValueError("thread_key must be at most 1024 UTF-8 bytes")
+        span.set_attribute("threadify.thread_key", key)
+
+    if context is not None:
+        if not isinstance(context, Mapping):
+            raise TypeError("context must be a mapping")
+        for k, v in context.items():
+            attr_key = str(k).strip()
+            if not attr_key or v is None:
+                continue
+            if isinstance(v, (bool, int, float, str)):
+                span.set_attribute(f"threadify.context.{attr_key}", v)
+            else:
+                span.set_attribute(f"threadify.context.{attr_key}", json.dumps(v))
+
+    return span
 
 
 class ThreadifySpanExporter(_SpanExporterBase):

@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- `threadify.mark(span, step_name, thread_key=None, context=None)` marks an
+  OpenTelemetry span as a Threadify step (`threadify.step_name`, optional
+  `threadify.thread_key` and `threadify.context.*`). Marked spans are captured
+  without ticking them in Connectors -> OpenTelemetry.
+
 ### Changed (breaking)
 
 - `thread.can(step_name, options=None, *, context=None)` now asks permission

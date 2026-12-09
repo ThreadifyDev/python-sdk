@@ -21,7 +21,7 @@ from threadify.models import (
     WaitOptions,
 )
 from threadify.notification import Notification
-from threadify.otel_exporter import ThreadifySpanExporter
+from threadify.otel_exporter import ThreadifySpanExporter, mark
 from threadify.step import DuplicateStepError, ThreadStep, is_duplicate_error
 from threadify.thread import ThreadInstance
 from threadify.waiting import PermissionGrant, ThreadifyError, WaitResult
@@ -42,6 +42,7 @@ __all__ = [
     "ArchivedThread",
     "ArchivedStep",
     "ThreadifySpanExporter",
+    "mark",
     "ConnectOptions",
     "RecordThreadOptions",
     "StepResult",

@@ -425,3 +425,41 @@ class ExportResultTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await asyncio.to_thread(exporter.force_flush))
         finally:
             await asyncio.to_thread(provider.shutdown)
+
+
+class MarkHelperTests(unittest.TestCase):
+    def test_mark_sets_step_name_thread_key_and_context(self):
+        from threadify import mark
+        from threadify.otel_exporter import mark as otel_mark
+
+        self.assertIs(mark, otel_mark)
+        attrs: dict[str, object] = {}
+
+        class FakeSpan:
+            def set_attribute(self, key: str, value: object) -> None:
+                attrs[key] = value
+
+        fake = FakeSpan()
+        ret = mark(
+            fake,
+            "charge_card",
+            thread_key="order:42",
+            context={"amount": 50, "currency": "USD", "retry": False, "meta": {"gw": "stripe"}, "skip": None},
+        )
+        self.assertIs(ret, fake)
+        self.assertEqual(
+            attrs,
+            {
+                "threadify.step_name": "charge_card",
+                "threadify.thread_key": "order:42",
+                "threadify.context.amount": 50,
+                "threadify.context.currency": "USD",
+                "threadify.context.retry": False,
+                "threadify.context.meta": '{"gw": "stripe"}',
+            },
+        )
+        self.assertIsNone(mark(None, "noop"))
+        with self.assertRaises(ValueError):
+            mark(fake, "   ")
+        with self.assertRaises(ValueError):
+            mark(fake, "ok", thread_key="")
