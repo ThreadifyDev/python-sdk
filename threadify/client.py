@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Sequence
 from dataclasses import fields
+from typing import Any
 
 import websockets
 
@@ -25,6 +27,8 @@ from threadify.models import (
 
 def _copy_connect_options(src: ConnectOptions) -> ConnectOptions:
     data = {f.name: getattr(src, f.name) for f in fields(ConnectOptions)}
+    if data.get("jobs") is not None:
+        data["jobs"] = list(data["jobs"])
     return ConnectOptions(**data)
 
 
@@ -36,6 +40,9 @@ def _build_connect_options(
     max_in_flight: int | None,
     connect_timeout: float | None,
     logger: logging.Logger | None = None,
+    transport: str | None = None,
+    jobs: Sequence[Any] | None = None,
+    job_concurrency: int | None = None,
 ) -> ConnectOptions:
     cfg = _copy_connect_options(base) if base else ConnectOptions()
 
@@ -49,6 +56,14 @@ def _build_connect_options(
         cfg.connect_timeout = connect_timeout
     if logger is not None:
         cfg.logger = logger
+    if transport is not None:
+        cfg.transport = transport
+    if jobs is not None:
+        if isinstance(jobs, (str, bytes)) or not isinstance(jobs, Sequence):
+            raise TypeError("jobs must be a sequence of job(...) definitions")
+        cfg.jobs = list(jobs)
+    if job_concurrency is not None:
+        cfg.job_concurrency = job_concurrency
 
     cfg.with_defaults()
     cfg.validate()
@@ -73,6 +88,9 @@ class Threadify:
         connect_timeout: float | None = None,
         logger: logging.Logger | None = None,
         options: ConnectOptions | None = None,
+        transport: str | None = None,
+        jobs: Sequence[Any] | None = None,
+        job_concurrency: int | None = None,
     ) -> Connection:
         """Connect to your Threadify Engine.
 
@@ -89,13 +107,21 @@ class Threadify:
             max_in_flight=max_in_flight,
             connect_timeout=connect_timeout,
             logger=logger,
+            transport=transport,
+            jobs=jobs,
+            job_concurrency=job_concurrency,
         )
 
         try:
-            ws = await asyncio.wait_for(
-                websockets.connect(ws_url),
-                timeout=cfg.connect_timeout,
-            )
+            if cfg.transport == "grpc":
+                from threadify.grpc_transport import GRPCTransport
+
+                ws = GRPCTransport(engine_url, connect_timeout=cfg.connect_timeout)
+            else:
+                ws = await asyncio.wait_for(
+                    websockets.connect(ws_url),
+                    timeout=cfg.connect_timeout,
+                )
         except Exception as exc:
             from threadify.waiting import http_error
 
@@ -112,9 +138,12 @@ class Threadify:
             FIELD_MAX_IN_FLIGHT: cfg.max_in_flight,
         }
         try:
-            await ws.send(json.dumps(connect_msg))
+            if cfg.transport == "grpc":
+                await asyncio.wait_for(ws.send_message(connect_msg), timeout=cfg.connect_timeout)
+            else:
+                await ws.send(json.dumps(connect_msg))
             raw = await asyncio.wait_for(ws.recv(), timeout=cfg.connect_timeout)
-            resp = json.loads(raw)
+            resp = raw if isinstance(raw, dict) else json.loads(raw)
             if resp.get(FIELD_ACTION) != ACTION_CONNECT or resp.get(FIELD_STATUS) != STATUS_SUCCESS:
                 raise ConnectionError(resp.get(FIELD_MESSAGE, "connection failed"))
         except BaseException:
@@ -131,6 +160,13 @@ class Threadify:
             logger=cfg.logger,
         )
 
+        if cfg.jobs:
+            try:
+                await conn._job_runner.register(cfg.jobs, cfg.job_concurrency)
+            except BaseException:
+                await conn.close(timeout=0)
+                raise
+
         return conn
 
     @staticmethod
@@ -144,6 +180,9 @@ class Threadify:
         connect_timeout: float | None = None,
         logger: logging.Logger | None = None,
         options: ConnectOptions | None = None,
+        transport: str | None = None,
+        jobs: Sequence[Any] | None = None,
+        job_concurrency: int | None = None,
     ) -> ThreadifyFactory:
         engine_endpoints(engine_url)  # fail early on a missing or invalid URL
         cfg = _build_connect_options(
@@ -153,6 +192,9 @@ class Threadify:
             max_in_flight=max_in_flight,
             connect_timeout=connect_timeout,
             logger=logger,
+            transport=transport,
+            jobs=jobs,
+            job_concurrency=job_concurrency,
         )
         return ThreadifyFactory(
             engine_url=engine_url,

@@ -4,6 +4,12 @@
 
 ### Added
 
+- Opt-in native gRPC via `transport="grpc"` on connections, factories and
+  `ConnectOptions`. Commands use typed protobuf RPCs, notifications use a
+  server stream, and ACKs are unary. Request cancellation reaches the server;
+  URL prefixes and GraphQL reads are preserved. Multi-instance ingress must
+  preserve session affinity. There is no automatic downgrade or operation replay.
+
 - `threadify.mark(span, step_name, thread_key=None, context=None)` marks an
   OpenTelemetry span as a Threadify step (`threadify.step_name`, optional
   `threadify.thread_key` and `threadify.context.*`). Marked spans are captured
@@ -11,6 +17,12 @@
 
 ### Changed (breaking)
 
+- "Contract" is now "rulebook" everywhere, with no aliases, and needs an Engine
+  with the same rename: the `contract` key in `ThreadOptions` and
+  `RecordThreadOptions` is now `rulebook`; `contract_id`, `contract_name` and
+  `contract_version` on threads, notifications and archived threads are now
+  `rulebook_id`, `rulebook_name` and `rulebook_version`; `get_contract_id()` is
+  now `get_rulebook_id()`; `FIELD_CONTRACT_NAME` is now `FIELD_RULEBOOK_NAME`.
 - `thread.can(step_name, options=None, *, context=None)` now asks permission
   before a side effect. It runs the rulebook's `before` rules with `context` and,
   when allowed, reserves the step for this invocation until it's reported or
@@ -29,6 +41,11 @@
   `thread.wait_for(step_name, step_id=...)` in place of `wait_for_validation`.
 
 Needs an Engine that supports the `can` action and looking-back `waitFor`.
+
+### Fixed
+
+- Normalize Engine notification sources `execution` and `validation` to SDK
+  subscription names `step` and `rule`, matching the JavaScript and Go SDKs.
 
 ## [0.6.0] - 2026-12-05
 

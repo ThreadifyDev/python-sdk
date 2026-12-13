@@ -17,14 +17,14 @@ async def main():
             "order:ORD-PY-123",
             {
                 "label": "Order ORD-PY-123",
-                "contract": "order_processing",
+                "rulebook": "order_processing",
                 "role": "customer",
                 "refs": {"order_id": "ORD-PY-123"},
                 "tags": ["priority"],
             },
         )
         print(f"Thread ready: {thread.thread_id}")
-        # Later requests can use conn.thread("order:ORD-PY-123") without the contract.
+        # Later requests can use conn.thread("order:ORD-PY-123") without the rulebook.
         # Once completed, this key rejects writes; use a new order ID for a new order.
 
         # 3. Record steps using the fluent API

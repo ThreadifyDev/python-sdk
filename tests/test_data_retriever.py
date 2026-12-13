@@ -74,7 +74,7 @@ class TestDataRetriever:
                 "data": {
                     "thread": {
                         "id": "t-dr-001",
-                        "contractName": "order_flow",
+                        "rulebookName": "order_flow",
                         "status": "completed",
                         "refs": '{"orderId":"ORD-123"}',
                     },
@@ -87,7 +87,7 @@ class TestDataRetriever:
 
         thread = await dr.get_thread("t-dr-001")
         assert thread.id == "t-dr-001"
-        assert thread.contract_name == "order_flow"
+        assert thread.rulebook_name == "order_flow"
         assert thread.status == "completed"
         assert thread.refs.get("orderId") == "ORD-123"
 

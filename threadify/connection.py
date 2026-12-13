@@ -8,6 +8,9 @@ import math
 from collections.abc import AsyncIterator, Callable
 from typing import TYPE_CHECKING, Any
 
+from threadify.grpc_transport import GRPCTransport
+from threadify.jobs import AppJobRunner
+
 if TYPE_CHECKING:
     from threadify.data_retriever import ArchivedThread, DataRetriever
     from threadify.notification import Notification
@@ -17,6 +20,7 @@ from threadify.models import (
     ACTION_ACK_NOTIFICATION,
     ACTION_CLOSE_CONNECTION,
     ACTION_HEARTBEAT,
+    ACTION_JOB_RUN,
     ACTION_JOIN_THREAD,
     ACTION_NOTIFICATION,
     ACTION_NOTIFICATION_BATCH,
@@ -29,7 +33,6 @@ from threadify.models import (
     FIELD_ACK_TOKEN,
     FIELD_ACTION,
     FIELD_CODE,
-    FIELD_CONTRACT_NAME,
     FIELD_EVENT_TYPES,
     FIELD_FINISHED_AT,
     FIELD_IDEMPOTENCY_KEY,
@@ -41,6 +44,7 @@ from threadify.models import (
     FIELD_PROCESSED,
     FIELD_REFS,
     FIELD_ROLE,
+    FIELD_RULEBOOK_NAME,
     FIELD_SERVICE_NAME,
     FIELD_STARTED_AT,
     FIELD_STATUS,
@@ -102,6 +106,7 @@ class Connection:
         self._idle.set()
 
         self._data_retriever: DataRetriever | None = None
+        self._job_runner = AppJobRunner(self)
 
         self._listener_task = asyncio.ensure_future(self._read_loop())
         self._heartbeat_task = asyncio.ensure_future(self._heartbeat_loop())
@@ -118,7 +123,7 @@ class Connection:
         try:
             async for raw in self._ws:
                 try:
-                    msg = json.loads(raw)
+                    msg = raw if isinstance(raw, dict) else json.loads(raw)
                 except (json.JSONDecodeError, TypeError):
                     continue
 
@@ -133,6 +138,8 @@ class Connection:
                     for n in msg.get(FIELD_NOTIFICATIONS, []):
                         if isinstance(n, dict):
                             self._handle_notification(n, "")
+                elif action == ACTION_JOB_RUN and self._job_runner.has_jobs:
+                    self._job_runner.handle_job_run(msg)
                 elif msg.get("requestId"):
                     pending = self._requests.get(msg["requestId"])
                     if pending is not None and not pending.done():
@@ -144,6 +151,14 @@ class Connection:
         finally:
             self._connected = False
             self._closed_event.set()
+            for thread in self._threads.values():
+                for wait in thread._pending_waits.values():
+                    if not wait.future.done():
+                        wait.future.set_exception(
+                            ConnectionError(
+                                "Threadify connection closed while waiting for notification"
+                            )
+                        )
             for pending in self._requests.values():
                 if not pending.done():
                     pending.set_exception(
@@ -239,7 +254,10 @@ class Connection:
         deadline = asyncio.get_running_loop().time() + timeout
 
         async def exchange():
-            await self._send({**message, "requestId": request_id})
+            if isinstance(self._ws, GRPCTransport):
+                await self._ws.send_message({**message, "requestId": request_id}, timeout=timeout)
+            else:
+                await self._send({**message, "requestId": request_id})
             return await future
 
         self._begin()
@@ -257,6 +275,10 @@ class Connection:
                 )
             return response
         except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+            # Native gRPC cancellation applies to every RPC, including ordinary
+            # commands; WebSocket waits retain the existing cancelWait message.
+            if isinstance(self._ws, GRPCTransport):
+                self._ws.cancel_request(request_id)
             if self._connected and (message.get("await") or message.get("waitFor")):
                 try:
                     await asyncio.wait_for(
@@ -299,16 +321,21 @@ class Connection:
                     self._recv_queue.put_nowait(msg)
 
     async def _send(self, msg: dict[str, Any]) -> None:
-        """Send a JSON message over the WebSocket."""
+        """Send an operation using the selected transport."""
         if not self._connected:
-            raise ConnectionError("WebSocket is not connected")
-        await self._ws.send(json.dumps(msg))
+            raise ConnectionError("Threadify is not connected")
+        # Avoid a JSON round trip in the gRPC adapter. The WebSocket path keeps
+        # its public protocol and test-double contract unchanged.
+        if isinstance(self._ws, GRPCTransport):
+            await self._ws.send_message(msg)
+        else:
+            await self._ws.send(json.dumps(msg))
 
     async def thread(self, thread_key: str, options: ThreadOptions | None = None) -> ThreadInstance:
         """Atomically create or resume an application-owned key.
 
-        Options are creation defaults; resuming loads the stored contract version.
-        Terminal threads and explicitly conflicting contracts are rejected.
+        Options are creation defaults; resuming loads the stored rulebook version.
+        Terminal threads and explicitly conflicting rulebooks are rejected.
         """
         from threadify.thread import ThreadInstance
 
@@ -320,10 +347,10 @@ class Connection:
         if options is not None and not isinstance(options, dict):
             raise TypeError("thread options must be a dictionary")
         opts = options or {}
-        unknown = opts.keys() - {"label", "contract", "refs", "tags", "service_name", "role"}
+        unknown = opts.keys() - {"label", "rulebook", "refs", "tags", "service_name", "role"}
         if unknown:
             raise TypeError(f"unknown thread options: {', '.join(sorted(unknown))}")
-        for name in ("label", "contract", "service_name", "role"):
+        for name in ("label", "rulebook", "service_name", "role"):
             if name in opts and (not isinstance(opts[name], str) or not opts[name].strip()):
                 raise TypeError(f"{name} must be a non-empty string when supplied")
         refs = opts.get("refs", {})
@@ -344,7 +371,7 @@ class Connection:
         }
         for option, field in (
             ("label", "label"),
-            ("contract", FIELD_CONTRACT_NAME),
+            ("rulebook", FIELD_RULEBOOK_NAME),
             ("role", FIELD_ROLE),
             ("refs", FIELD_REFS),
             ("tags", FIELD_TAGS),
@@ -361,9 +388,9 @@ class Connection:
             self._threads[thread_id] = thread
         thread.thread_key = thread_key
         thread.label = response.get("label", "")
-        thread.contract_id = response.get("contractId") or ""
-        thread.contract_name = response.get("contractName") or ""
-        thread.contract_version = response.get("contractVersion")
+        thread.rulebook_id = response.get("rulebookId") or ""
+        thread.rulebook_name = response.get("rulebookName") or ""
+        thread.rulebook_version = response.get("rulebookVersion")
         thread.refs = dict(response.get("refs") or {})
         thread.tags = list(response.get("tags") or [])
         return thread
@@ -387,7 +414,7 @@ class Connection:
         The Engine creates or resumes the thread and records the step in one
         message, so a thread can never be left without the step that caused it
         (for example when the process closes between thread() and step()).
-        ``thread`` holds creation defaults: label, contract, role, refs, tags.
+        ``thread`` holds creation defaults: label, rulebook, role, refs, tags.
         """
         from types import SimpleNamespace
 
@@ -408,10 +435,10 @@ class Connection:
         if thread is not None and not isinstance(thread, dict):
             raise TypeError("thread options must be a dictionary")
         opts = thread or {}
-        unknown = opts.keys() - {"label", "contract", "role", "refs", "tags"}
+        unknown = opts.keys() - {"label", "rulebook", "role", "refs", "tags"}
         if unknown:
             raise TypeError(f"unknown thread options: {', '.join(sorted(unknown))}")
-        for name in ("label", "contract", "role"):
+        for name in ("label", "rulebook", "role"):
             if name in opts and (not isinstance(opts[name], str) or not opts[name].strip()):
                 raise TypeError(f"{name} must be a non-empty string when supplied")
         if "refs" in opts and (
@@ -447,7 +474,7 @@ class Connection:
         thread_fields = {}
         for option, field in (
             ("label", "label"),
-            ("contract", FIELD_CONTRACT_NAME),
+            ("rulebook", FIELD_RULEBOOK_NAME),
             ("role", FIELD_ROLE),
             ("refs", FIELD_REFS),
             ("tags", FIELD_TAGS),
@@ -512,7 +539,7 @@ class Connection:
     async def start(
         self,
         label: str = "",
-        contract_name: str = "",
+        rulebook_name: str = "",
         service_name: str = "",
         refs: dict[str, Any] | None = None,
         tags: list[str] | None = None,
@@ -539,8 +566,8 @@ class Connection:
         }
 
         effective_role = role
-        if contract_name:
-            msg[FIELD_CONTRACT_NAME] = contract_name
+        if rulebook_name:
+            msg[FIELD_RULEBOOK_NAME] = rulebook_name
             if not effective_role:
                 if effective_service:
                     effective_role = effective_service.removesuffix("-service")
@@ -568,17 +595,17 @@ class Connection:
         thread = ThreadInstance(
             self,
             thread_id,
-            resp.get("contractId") or contract_name,
+            resp.get("rulebookId") or rulebook_name,
             effective_role,
             resp.get(FIELD_ACCESS_LEVEL, ""),
             dict(resp.get("refs", message_refs) or {}),
         )
-        # Trace-only exporter correlation can resume a contracted thread even
-        # when this span omitted the contract; retain the Engine's metadata.
+        # Trace-only exporter correlation can resume a rulebook-bound thread even
+        # when this span omitted the rulebook; retain the Engine's metadata.
         thread.thread_key = resp.get("threadKey") or None
         thread.label = resp.get("label", label_value)
-        thread.contract_name = resp.get("contractName") or contract_name
-        thread.contract_version = resp.get("contractVersion")
+        thread.rulebook_name = resp.get("rulebookName") or rulebook_name
+        thread.rulebook_version = resp.get("rulebookVersion")
         thread.tags = list(resp.get("tags", tags) or [])
         self._threads[thread_id] = thread
         self._logger.debug(f"Thread started: {thread_id}")
@@ -640,9 +667,7 @@ class Connection:
                     if not raw_message:
                         message = "Joining another team's thread requires an invite token"
                     elif "invite" not in raw_message.lower():
-                        message = (
-                            f"{raw_message} (joining another team's thread requires an invite token)"
-                        )
+                        message = f"{raw_message} (joining another team's thread requires an invite token)"
                     else:
                         message = raw_message
                 else:
@@ -662,25 +687,25 @@ class Connection:
             thread = ThreadInstance(
                 self,
                 joined_thread_id,
-                resp.get("contractId", ""),
+                resp.get("rulebookId", ""),
                 thread_role,
                 resp.get(FIELD_ACCESS_LEVEL, ""),
                 dict(resp.get("refs") or {}) or None,
             )
             self._threads[joined_thread_id] = thread
         else:
-            if "contractId" in resp:
-                thread.contract_id = resp.get("contractId") or ""
+            if "rulebookId" in resp:
+                thread.rulebook_id = resp.get("rulebookId") or ""
             if FIELD_ROLE in resp:
                 thread.role = thread_role
             if FIELD_ACCESS_LEVEL in resp:
                 thread.access_level = resp.get(FIELD_ACCESS_LEVEL, "")
             if resp.get("refs"):
                 thread.refs = dict(resp["refs"])
-        if resp.get("contractName"):
-            thread.contract_name = resp["contractName"]
-        if "contractVersion" in resp:
-            thread.contract_version = resp["contractVersion"]
+        if resp.get("rulebookName"):
+            thread.rulebook_name = resp["rulebookName"]
+        if "rulebookVersion" in resp:
+            thread.rulebook_version = resp["rulebookVersion"]
         if resp.get("label"):
             thread.label = resp["label"]
         if resp.get("threadKey"):
@@ -703,6 +728,8 @@ class Connection:
         ):
             raise ValueError("close timeout must be a non-negative number of seconds")
         if self._connected:
+            if self._job_runner.has_jobs:
+                await self._job_runner.drain(timeout)
             await self._drain(timeout)
         if not self._connected:
             await self._ws.close()
@@ -860,6 +887,7 @@ class Connection:
 
     def _get_event_pattern(self, notif: Notification) -> str:
         source = notif.source or "step"
+        source = {"execution": "step", "validation": "rule"}.get(source, source)
         event_type = STATUS_SUCCESS
         if notif.notification_type:
             parts = notif.notification_type.split(".", 1)
@@ -870,17 +898,18 @@ class Connection:
 
     def _trigger_handlers(self, event_pattern: str, notif: Notification) -> None:
         step_name = notif.step_name
-        contract_name = notif.contract_name
+        rulebook_name = notif.rulebook_name
         source = event_pattern.split(".", 1)[0]
 
         keys_to_check = []
-        if contract_name:
-            keys_to_check.append(f"{event_pattern}:{contract_name}@{step_name}")
+        if rulebook_name:
+            keys_to_check.append(f"{event_pattern}:{rulebook_name}@{step_name}")
         keys_to_check.append(f"{event_pattern}:{step_name}")
         keys_to_check.append(f"{source}.*:{step_name}")
         keys_to_check.append(f"*:{step_name}")
+        keys_to_check.extend((f"{event_pattern}:global", f"{source}.*:global", "*:global"))
 
-        for key in keys_to_check:
+        for key in dict.fromkeys(keys_to_check):
             handlers = self._notification_handlers.get(key, [])
             for handler in handlers:
                 try:
@@ -945,6 +974,8 @@ class Connection:
             raise RuntimeError("Not connected")
         for step_name, event_types in self._active_subscriptions.items():
             await self._send_subscription(step_name, event_types)
+        if self._job_runner.has_jobs:
+            await self._job_runner.reregister()
 
     def _remove_thread(self, thread_id: str) -> None:
         self._threads.pop(thread_id, None)

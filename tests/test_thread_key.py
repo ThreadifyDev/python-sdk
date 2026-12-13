@@ -64,10 +64,10 @@ class ThreadKeyTests(unittest.IsolatedAsyncioTestCase):
     async def request(self):
         return await asyncio.wait_for(self.ws.sent.get(), 1)
 
-    async def test_creation_and_resume_load_stored_defaults_and_pinned_contract(self):
+    async def test_creation_and_resume_load_stored_defaults_and_pinned_rulebook(self):
         options = {
             "label": "Session",
-            "contract": "agent",
+            "rulebook": "agent",
             "refs": {"customer": "123"},
             "tags": ["priority"],
             "service_name": "worker",
@@ -77,14 +77,14 @@ class ThreadKeyTests(unittest.IsolatedAsyncioTestCase):
         request = await self.request()
         self.assertEqual(request["action"], "thread")
         self.assertEqual(request["threadKey"], "session:123")
-        self.assertEqual(request["contractName"], "agent")
+        self.assertEqual(request["rulebookName"], "agent")
         self.assertEqual(request["serviceName"], "worker")
         self.assertEqual(request["role"], "agent")
         metadata = {
             "label": "Session",
-            "contractId": "contract-id",
-            "contractName": "agent",
-            "contractVersion": 4,
+            "rulebookId": "rulebook-id",
+            "rulebookName": "agent",
+            "rulebookVersion": 4,
             "refs": {"customer": "123"},
             "tags": ["priority"],
         }
@@ -93,14 +93,14 @@ class ThreadKeyTests(unittest.IsolatedAsyncioTestCase):
         # Supply changed creation defaults on resume; Engine's persisted values win.
         resumed = self.acquire("session:123", {"label": "Changed", "refs": {"customer": "456"}})
         request = await self.request()
-        self.assertNotIn("contractName", request)
+        self.assertNotIn("rulebookName", request)
         self.assertEqual(request["serviceName"], "agent-service")
         await self.ws.reply(request, **metadata)
         self.assertIs(await resumed, thread)
         self.assertEqual((thread.thread_key, thread.label), ("session:123", "Session"))
         self.assertEqual(
-            (thread.contract_id, thread.contract_name, thread.contract_version),
-            ("contract-id", "agent", 4),
+            (thread.rulebook_id, thread.rulebook_name, thread.rulebook_version),
+            ("rulebook-id", "agent", 4),
         )
         self.assertEqual(thread.refs, {"customer": "123"})
         self.assertEqual(thread.tags, ["priority"])
@@ -109,9 +109,9 @@ class ThreadKeyTests(unittest.IsolatedAsyncioTestCase):
         self.conn._threads.clear()
         resumed = self.acquire("session:123")
         request = await self.request()
-        self.assertNotIn("contractName", request)
+        self.assertNotIn("rulebookName", request)
         await self.ws.reply(request, **metadata)
-        self.assertEqual((await resumed).contract_version, 4)
+        self.assertEqual((await resumed).rulebook_version, 4)
 
     async def test_concurrent_out_of_order_responses_match_only_request_id(self):
         first = self.acquire("first")
@@ -127,8 +127,8 @@ class ThreadKeyTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.conn._requests)
 
     async def test_conflicting_and_closed_keys_never_fall_back_to_creation(self):
-        for message in ("thread is closed", "contract conflicts with stored thread"):
-            task = self.acquire("session", {"contract": "other"})
+        for message in ("thread is closed", "rulebook conflicts with stored thread"):
+            task = self.acquire("session", {"rulebook": "other"})
             request = await self.request()
             await self.ws.reply(request, status="error", message=message)
             with self.assertRaisesRegex(ThreadifyError, message):
@@ -143,13 +143,13 @@ class ThreadKeyTests(unittest.IsolatedAsyncioTestCase):
                 await self.conn.thread(key)
         for options in (
             [],
-            {"contract": ""},
+            {"rulebook": ""},
             {"label": " "},
             {"service_name": 3},
             {"refs": {"a": 3}},
             {"refs": {"": "a"}},
             {"tags": [""]},
-            {"contract_name": "old-spelling"},
+            {"rulebook_name": "old-spelling"},
         ):
             with self.subTest(options=options), self.assertRaises((TypeError, ValueError)):
                 await self.conn.thread("session", options)
@@ -172,7 +172,7 @@ class ThreadKeyTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.ws.sent.empty())
         self.assertFalse(self.conn._requests)
 
-    async def test_trace_only_compatibility_loads_stored_contract_metadata(self):
+    async def test_trace_only_compatibility_loads_stored_rulebook_metadata(self):
         task = asyncio.create_task(self.conn.start(refs={"otel_trace_id": "trace-id"}))
         self.tasks.append(task)
         request = await self.request()
@@ -182,9 +182,9 @@ class ThreadKeyTests(unittest.IsolatedAsyncioTestCase):
                 "action": "startThread",
                 "status": "success",
                 "threadId": "stored-id",
-                "contractId": "contract-id",
-                "contractName": "agent",
-                "contractVersion": 4,
+                "rulebookId": "rulebook-id",
+                "rulebookName": "agent",
+                "rulebookVersion": 4,
                 "label": "Original",
                 "refs": {"customer": "123"},
                 "tags": ["stored"],
@@ -192,8 +192,8 @@ class ThreadKeyTests(unittest.IsolatedAsyncioTestCase):
         )
         thread = await task
         self.assertEqual(
-            (thread.contract_id, thread.contract_name, thread.contract_version),
-            ("contract-id", "agent", 4),
+            (thread.rulebook_id, thread.rulebook_name, thread.rulebook_version),
+            ("rulebook-id", "agent", 4),
         )
         self.assertEqual(thread.label, "Original")
         self.assertEqual(thread.refs, {"customer": "123"})

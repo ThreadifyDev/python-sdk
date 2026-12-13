@@ -4,6 +4,18 @@ from threadify.client import (
 )
 from threadify.connection import Connection
 from threadify.data_retriever import ArchivedStep, ArchivedThread, DataRetriever
+from threadify.jobs import (
+    AppJobContext,
+    AppJobDefinition,
+    JobLeaseLostError,
+    JobRetryOptions,
+    JobRunMeta,
+    JobSnapshotStep,
+    JobThreadSnapshot,
+    JobTriggerInfo,
+    NonRetryableError,
+    job,
+)
 from threadify.models import (
     AccessLevel,
     CompleteDataOptions,
@@ -54,6 +66,16 @@ __all__ = [
     "CompleteDataOptions",
     "HistoryQueryOptions",
     "AccessLevel",
+    "AppJobContext",
+    "AppJobDefinition",
+    "JobLeaseLostError",
+    "JobRetryOptions",
+    "JobRunMeta",
+    "JobSnapshotStep",
+    "JobThreadSnapshot",
+    "JobTriggerInfo",
+    "NonRetryableError",
+    "job",
 ]
 
 __version__ = "0.6.0"

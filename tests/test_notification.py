@@ -20,7 +20,7 @@ class TestNotificationConstruction:
             "threadId": "t-123",
             "stepId": "s-456",
             "stepName": "order_placed",
-            "contractName": "order_flow",
+            "rulebookName": "order_flow",
             "status": "violated",
             "stepStatus": "success",
             "severity": "critical",
@@ -33,7 +33,7 @@ class TestNotificationConstruction:
         assert notif.notification_id == "n-001"
         assert notif.thread_id == "t-123"
         assert notif.step_name == "order_placed"
-        assert notif.contract_name == "order_flow"
+        assert notif.rulebook_name == "order_flow"
         assert notif.severity == "critical"
         assert notif.source == "validation"
         assert notif.notification_type == "rule.violated"

@@ -20,7 +20,7 @@ async def main():
                 f"parity:{os.environ['THREADIFY_PARITY_ID']}",
                 {
                     "label": "SDK parity",
-                    "contract": os.environ["THREADIFY_CONTRACT"],
+                    "rulebook": os.environ["THREADIFY_RULEBOOK"],
                     "role": "python",
                     "refs": {"parity_id": os.environ["THREADIFY_PARITY_ID"]},
                 },

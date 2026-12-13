@@ -29,7 +29,9 @@ def _make_connection():
     ws = _make_mock_ws()
     conn = Connection.__new__(Connection)
     # Call __init__ to set all fields, then override tasks so they don't run.
-    conn.__init__(ws, "test-key", "test-service", "https://example.com/graphql", debug=False, max_in_flight=10)
+    conn.__init__(
+        ws, "test-key", "test-service", "https://example.com/graphql", debug=False, max_in_flight=10
+    )
     # Cancel the actual tasks before replacing their handles. Otherwise the
     # listener can close the connection while response-queue tests are running.
     conn._listener_task.cancel()
@@ -174,7 +176,7 @@ class TestWaitResponse:
 
 class TestLegacyStartCompatibility:
     @pytest.mark.asyncio
-    async def test_start_with_label_and_optional_contract(self):
+    async def test_start_with_label_and_optional_rulebook(self):
         conn = _make_connection()
         conn._send = AsyncMock()
         conn._wait_response = AsyncMock(
@@ -193,11 +195,11 @@ class TestLegacyStartCompatibility:
         assert thread.refs["serviceName"] == "test-service"
         sent_msg = conn._send.call_args.args[0]
         assert sent_msg["refs"]["label"] == "customer-123"
-        assert sent_msg["contractName"] == "customer"
+        assert sent_msg["rulebookName"] == "customer"
         assert sent_msg["role"] == "test"
 
     @pytest.mark.asyncio
-    async def test_start_with_refs_and_contract(self):
+    async def test_start_with_refs_and_rulebook(self):
         conn = _make_connection()
         conn._send = AsyncMock()
         conn._wait_response = AsyncMock(
@@ -208,7 +210,7 @@ class TestLegacyStartCompatibility:
             }
         )
 
-        thread = await conn.start(refs={"customer_id": "123"}, contract_name="customer")
+        thread = await conn.start(refs={"customer_id": "123"}, rulebook_name="customer")
 
         assert thread.thread_id == "thread-legacy-123"
         assert thread.refs["customer_id"] == "123"
@@ -216,28 +218,28 @@ class TestLegacyStartCompatibility:
         sent_msg = conn._send.call_args.args[0]
         assert sent_msg["refs"]["customer_id"] == "123"
         assert "label" not in sent_msg["refs"]
-        assert sent_msg["contractName"] == "customer"
+        assert sent_msg["rulebookName"] == "customer"
 
     @pytest.mark.asyncio
-    async def test_start_without_contract_still_works(self):
+    async def test_start_without_rulebook_still_works(self):
         conn = _make_connection()
         conn._send = AsyncMock()
         conn._wait_response = AsyncMock(
             return_value={
                 "action": "startThread",
                 "status": "success",
-                "threadId": "thread-no-contract-123",
+                "threadId": "thread-no-rulebook-123",
             }
         )
 
         thread = await conn.start("customer-123")
 
-        assert thread.thread_id == "thread-no-contract-123"
+        assert thread.thread_id == "thread-no-rulebook-123"
         assert thread.refs["label"] == "customer-123"
         assert thread.refs["serviceName"] == "test-service"
         sent_msg = conn._send.call_args.args[0]
         assert sent_msg["refs"]["label"] == "customer-123"
-        assert "contractName" not in sent_msg
+        assert "rulebookName" not in sent_msg
         assert "role" not in sent_msg
 
     @pytest.mark.asyncio
@@ -253,7 +255,7 @@ class TestLegacyStartCompatibility:
         )
 
         thread = await conn.start(
-            contract_name="order_processing",
+            rulebook_name="order_processing",
             role="merchant",
             refs={"customer_id": "123"},
             tags=["priority", "external"],
@@ -265,7 +267,7 @@ class TestLegacyStartCompatibility:
         assert thread.refs["customer_id"] == "123"
         assert thread.refs["serviceName"] == "test-service"
         sent_msg = conn._send.call_args.args[0]
-        assert sent_msg["contractName"] == "order_processing"
+        assert sent_msg["rulebookName"] == "order_processing"
         assert sent_msg["role"] == "merchant"
         assert sent_msg["refs"]["customer_id"] == "123"
         assert sent_msg["tags"] == ["priority", "external"]
@@ -503,6 +505,23 @@ class TestJoin:
 
 
 class TestNotificationHandling:
+    @pytest.mark.asyncio
+    async def test_global_step_subscription(self):
+        conn = _make_connection()
+        calls = []
+        conn.subscribe("step.success", calls.append)
+        conn._handle_notification(
+            {
+                "notificationId": "global-step",
+                "threadId": "thread",
+                "stepName": "arbitrary",
+                "source": "step",
+                "notificationType": "step.success",
+            },
+            "ack-token",
+        )
+        assert len(calls) == 1
+
     @pytest.mark.asyncio
     async def test_subscribe_unsubscribe(self):
         conn = _make_connection()

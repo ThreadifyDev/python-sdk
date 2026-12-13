@@ -5,12 +5,12 @@ from datetime import datetime, timezone
 from typing import Any
 
 from threadify.models import (
-    FIELD_CONTRACT_NAME,
     FIELD_DETAILS,
     FIELD_MESSAGE,
     FIELD_NOTIFICATION_ID,
     FIELD_NOTIFICATION_TYPE,
     FIELD_OWNER_ID,
+    FIELD_RULEBOOK_NAME,
     FIELD_SEVERITY,
     FIELD_SOURCE,
     FIELD_STATUS,
@@ -54,7 +54,7 @@ class Notification:
         self.thread_id: str = data.get(FIELD_THREAD_ID, "")
         self.step_id: str = data.get("stepId", "")
         self.step_name: str = data.get(FIELD_STEP_NAME, "")
-        self.contract_name: str = data.get(FIELD_CONTRACT_NAME, "")
+        self.rulebook_name: str = data.get(FIELD_RULEBOOK_NAME, "")
         self.status: str = data.get(FIELD_STATUS, "")
         self.step_status: str = data.get(FIELD_STEP_STATUS, "")
         self.severity: str = data.get(FIELD_SEVERITY, "")
@@ -147,7 +147,7 @@ class Notification:
             "threadId": self.thread_id,
             "stepId": self.step_id,
             "stepName": self.step_name,
-            "contractName": self.contract_name,
+            "rulebookName": self.rulebook_name,
             "status": self.status,
             "stepStatus": self.step_status,
             "severity": self.severity,

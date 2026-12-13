@@ -13,9 +13,9 @@ from threadify.models import (
 
 THREAD_FIELDS = """
     id
-    contractId
-    contractName
-    contractVersion
+    rulebookId
+    rulebookName
+    rulebookVersion
     ownerId
     companyId
     status
@@ -250,9 +250,9 @@ class ArchivedThread:
 
     def __init__(self, data: dict[str, Any], client: GraphQLClient):
         self.id: str = data.get("id", "")
-        self.contract_id: str = data.get("contractId", "")
-        self.contract_name: str = data.get("contractName", "")
-        self.contract_version: str = data.get("contractVersion", "")
+        self.rulebook_id: str = data.get("rulebookId", "")
+        self.rulebook_name: str = data.get("rulebookName", "")
+        self.rulebook_version: str = data.get("rulebookVersion", "")
         self.owner_id: str = data.get("ownerId", "")
         self.company_id: str = data.get("companyId", "")
         self.status: str = data.get("status", "")

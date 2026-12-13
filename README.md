@@ -39,7 +39,7 @@ async def main():
     try:
         thread = await conn.thread("order:ORD-123", {
             "label": "Order ORD-123",
-            "contract": "order_processing",
+            "rulebook": "order_processing",
             "role": "customer",
             "refs": {"order_id": "ORD-123"},
             "tags": ["priority"],
@@ -64,6 +64,40 @@ if __name__ == "__main__":
 ```
 
 The Engine URL is the first argument and is required: Threadify is self-hosted, so there is no default Engine. Use the URL from **Settings → Engine**. WebSocket and GraphQL paths are derived from it, including reverse-proxy prefixes.
+
+## Native gRPC
+
+Select gRPC explicitly for a compatible Engine:
+
+```python
+conn = await Threadify.connect(
+    "https://threadify.example.com",
+    api_key,
+    transport="grpc",
+    service_name="orders-service",
+)
+```
+
+`Threadify.create(..., transport="grpc")` and `ConnectOptions(transport="grpc")`
+work too. The default remains `"websocket"` during migration. Thread, step,
+permission and wait methods retain their API; archived reads still use GraphQL.
+Failed gRPC calls never trigger a WebSocket fallback or automatic replay.
+
+The Engine ingress must support native HTTP/2 gRPC at
+`/threadify.v1.ThreadifyService/*` under the supplied URL prefix. HTTPS verifies
+TLS certificates; an explicit HTTP URL uses cleartext HTTP/2. Notifications use
+a server stream and unary acknowledgements. Cancelling an SDK request cancels
+its RPC without interrupting other requests.
+
+Sessions belong to the Engine that accepted `Connect`. Use a URL pinned to one
+Engine instance, or ingress routing that preserves that session's mapping using
+`x-threadify-session`; ordinary round-robin request routing is unsupported.
+After a session or delivery stream fails, reconnect explicitly and inspect any
+uncertain operation before retrying it.
+
+Generated protobuf messages ship with the package. Maintainers use
+`python scripts/generate_proto.py [--check] [/path/to/sdk.proto]` with the pinned
+`grpcio-tools==1.86.0` development dependency and the canonical Engine schema.
 
 ## Entity profiles
 
@@ -100,6 +134,7 @@ base, including any proxy prefix) and API key first, then these keyword argument
 - `debug`
 - `max_in_flight`
 - `connect_timeout`
+- `transport` (`"websocket"` or `"grpc"`)
 
 Example:
 
@@ -150,7 +185,7 @@ internal `thread_id` between requests.
 ```python
 thread = await conn.thread("agent-session:123", {
     "label": "Agent session",
-    "contract": "agent_contract",
+    "rulebook": "agent_rulebook",
     "refs": {"customer_id": "123"},
     "tags": ["priority"],
 })
@@ -160,22 +195,22 @@ thread = await conn.thread("agent-session:123")
 await thread.step("tool_call").add_context({"tool": "search"}).success()
 ```
 
-The optional dictionary accepts `label`, `contract`, `refs`, `tags`,
+The optional dictionary accepts `label`, `rulebook`, `refs`, `tags`,
 `service_name`, and `role`. `ThreadOptions` is exported for type annotations.
-Labels, contracts, service names, and roles must be non-empty strings when
+Labels, rulebooks, service names, and roles must be non-empty strings when
 supplied; refs map non-empty string keys to string values, and tags are a list
 of non-empty strings.
 
 Options are creation defaults. Resuming loads the stored label, refs, tags,
-contract name, and pinned contract version into the returned handle. Repeating
-an existing contract is allowed; supplying a conflicting contract fails without
+rulebook name, and pinned rulebook version into the returned handle. Repeating
+an existing rulebook is allowed; supplying a conflicting rulebook fails without
 changing the thread. Use `await thread.add_refs({...})` to change references
 explicitly. Metadata is available as `thread.thread_key`, `thread.label`,
-`thread.contract_name`, `thread.contract_version`, `thread.refs`, and `thread.tags`.
+`thread.rulebook_name`, `thread.rulebook_version`, `thread.refs`, and `thread.tags`.
 
 Keys are trimmed, case-sensitive strings of at most 1024 UTF-8 bytes. Concurrent
 calls with the same key resolve to one thread. A key-only call on an unknown key
-creates a free-form thread, so initialize contracted sessions before collectors
+creates a free-form thread, so initialize rulebook-bound sessions before collectors
 or other workers report activity. Closed, completed, and cancelled threads reject
 acquisition and further writes; use a new key for a new process. `join()` remains
 available for internal IDs and invitation tokens.
@@ -277,8 +312,8 @@ A submitted event can still be persisted after its caller times out.
 With `wait_for=True`, duplicate, violated, unavailable, and mismatched validation
 responses raise `ThreadifyError` with a stable `code`; an ordinary acknowledgement
 is not a validation result. Normal non-waiting duplicate reports keep the existing
-`StepResult.duplicate` behavior. Contract definitions and Gherkin are enforced by
-the Engine; SDKs select the contract and role rather than parsing contracts.
+`StepResult.duplicate` behavior. Rulebook definitions and Gherkin are enforced by
+the Engine; SDKs select the rulebook and role rather than parsing rulebooks.
 
 ## Package CI and publishing
 

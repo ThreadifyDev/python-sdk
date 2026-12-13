@@ -1,4 +1,12 @@
 .PHONY: all install test lint fmt build publish-test publish clean
+.DEFAULT_GOAL := all
+
+.PHONY: proto check-proto
+proto:
+	python3 scripts/generate_proto.py
+
+check-proto:
+	python3 scripts/generate_proto.py --check
 
 all: lint test
 

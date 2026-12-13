@@ -68,7 +68,7 @@ class RecordTests(unittest.IsolatedAsyncioTestCase):
             message="done",
             thread={
                 "label": "minion-focus start",
-                "contract": "focus:2",
+                "rulebook": "focus:2",
                 "role": "runner",
                 "refs": {"user": "u1"},
                 "tags": ["cli"],
@@ -88,7 +88,7 @@ class RecordTests(unittest.IsolatedAsyncioTestCase):
             q["thread"],
             {
                 "label": "minion-focus start",
-                "contractName": "focus:2",
+                "rulebookName": "focus:2",
                 "role": "runner",
                 "refs": {"user": "u1"},
                 "tags": ["cli"],
@@ -173,7 +173,7 @@ class RecordTests(unittest.IsolatedAsyncioTestCase):
         bad = [
             {"status": "skipped"},
             {"context": "x"},
-            {"thread": {"contractName": "x"}},
+            {"thread": {"rulebookName": "x"}},
             {"thread": {"refs": {"a": 1}}},
             {"thread": {"tags": [""]}},
             {"idempotency_key": " "},

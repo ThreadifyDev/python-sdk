@@ -12,6 +12,9 @@ DEFAULT_WAIT_TIMEOUT = 5.0
 DEFAULT_MAX_IN_FLIGHT = 10
 MIN_MAX_IN_FLIGHT = 1
 MAX_MAX_IN_FLIGHT = 100
+DEFAULT_JOB_CONCURRENCY = 10
+MIN_JOB_CONCURRENCY = 1
+MAX_JOB_CONCURRENCY = 100
 DEFAULT_PROCESSED_MAX_SIZE = 10_000
 
 # Protocol actions
@@ -30,6 +33,14 @@ ACTION_NOTIFICATION_BATCH = "notification_batch"
 ACTION_CLOSE_CONNECTION = "closeConnection"
 ACTION_ACK_NOTIFICATION = "ack_notification"
 ACTION_HEARTBEAT = "heartbeat"
+ACTION_REGISTER_JOBS = "register_jobs"
+ACTION_JOB_RUN = "job_run"
+ACTION_JOB_HEARTBEAT = "job_heartbeat"
+ACTION_JOB_STEP_LOAD = "job_step_load"
+ACTION_JOB_STEP_SAVE = "job_step_save"
+ACTION_JOB_COMPLETE = "job_complete"
+ACTION_JOB_FAIL = "job_fail"
+ACTION_JOB_RELEASE = "job_release"
 
 # Protocol fields
 FIELD_ACTION = "action"
@@ -43,7 +54,7 @@ FIELD_THREAD_ID = "threadId"
 FIELD_STEP_NAME = "stepName"
 FIELD_ROLE = "role"
 FIELD_REFS = "refs"
-FIELD_CONTRACT_NAME = "contractName"
+FIELD_RULEBOOK_NAME = "rulebookName"
 FIELD_EVENT_TYPES = "eventTypes"
 FIELD_NOTIFICATION = "notification"
 FIELD_NOTIFICATIONS = "notifications"
@@ -130,19 +141,42 @@ class ConnectOptions:
     max_in_flight: int = DEFAULT_MAX_IN_FLIGHT
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT
     logger: logging.Logger | None = None
+    transport: str = "websocket"
+    jobs: list[Any] = field(default_factory=list)
+    job_concurrency: int = DEFAULT_JOB_CONCURRENCY
 
     def with_defaults(self) -> "ConnectOptions":
         if self.max_in_flight == 0:
             self.max_in_flight = DEFAULT_MAX_IN_FLIGHT
         if self.connect_timeout == 0:
             self.connect_timeout = DEFAULT_CONNECT_TIMEOUT
+        if self.job_concurrency == 0:
+            self.job_concurrency = DEFAULT_JOB_CONCURRENCY
         return self
 
     def validate(self) -> None:
+        if self.transport not in ("websocket", "grpc"):
+            raise ValueError("transport must be websocket or grpc")
         if not (MIN_MAX_IN_FLIGHT <= self.max_in_flight <= MAX_MAX_IN_FLIGHT):
             raise ValueError(
                 f"max_in_flight must be between {MIN_MAX_IN_FLIGHT} and {MAX_MAX_IN_FLIGHT}"
             )
+        if isinstance(self.job_concurrency, bool) or not isinstance(self.job_concurrency, int) or not (
+            MIN_JOB_CONCURRENCY <= self.job_concurrency <= MAX_JOB_CONCURRENCY
+        ):
+            raise ValueError(
+                f"job_concurrency must be an integer between {MIN_JOB_CONCURRENCY} and {MAX_JOB_CONCURRENCY}"
+            )
+        if self.jobs:
+            from threadify.jobs import AppJobDefinition
+
+            seen: set[str] = set()
+            for item in self.jobs:
+                if not isinstance(item, AppJobDefinition):
+                    raise TypeError("Every entry in jobs must be created with job(...)")
+                if item.name in seen:
+                    raise ValueError(f'Duplicate job name "{item.name}"')
+                seen.add(item.name)
 
 
 @dataclass
@@ -221,7 +255,7 @@ class NotificationData:
     thread_id: str = ""
     step_id: str = ""
     step_name: str = ""
-    contract_name: str = ""
+    rulebook_name: str = ""
     status: str = ""
     step_status: str = ""
     severity: str = ""
@@ -341,7 +375,7 @@ def reference_query(refs: RefQuery | dict[str, str], **filters: Any) -> RefQuery
 
 class ThreadOptions(TypedDict, total=False):
     label: str
-    contract: str
+    rulebook: str
     refs: dict[str, str]
     tags: list[str]
     service_name: str
@@ -352,7 +386,7 @@ class RecordThreadOptions(TypedDict, total=False):
     """Creation defaults for Connection.record(); resuming keeps stored values."""
 
     label: str
-    contract: str
+    rulebook: str
     role: str
     refs: dict[str, str]
     tags: list[str]

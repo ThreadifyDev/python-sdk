@@ -60,7 +60,7 @@ class ThreadInstance:
         self,
         conn: Any,  # Connection (forward ref to avoid circular import)
         thread_id: str,
-        contract_id: str = "",
+        rulebook_id: str = "",
         role: str = "",
         access_level: str = "",
         refs: dict[str, str] | None = None,
@@ -69,9 +69,9 @@ class ThreadInstance:
         self.thread_id = thread_id
         self.thread_key: str | None = None
         self.label = ""
-        self.contract_name = ""
-        self.contract_version: int | None = None
-        self.contract_id = contract_id
+        self.rulebook_name = ""
+        self.rulebook_version: int | None = None
+        self.rulebook_id = rulebook_id
         self.role = role
         self.access_level = access_level
         self.refs: dict[str, str] = refs or {}
@@ -188,6 +188,9 @@ class ThreadInstance:
             asyncio.TimeoutError: If the wait times out.
         """
         require_non_empty("step_name", step_name)
+
+        if self._conn.is_connected is False:
+            raise ConnectionError("Threadify connection closed while waiting for notification")
 
         timeout = DEFAULT_WAIT_TIMEOUT
         statuses: list[str] = []
@@ -333,9 +336,9 @@ class ThreadInstance:
         """Return the thread ID."""
         return self.thread_id
 
-    def get_contract_id(self) -> str:
-        """Return the contract ID (or empty string)."""
-        return self.contract_id
+    def get_rulebook_id(self) -> str:
+        """Return the rulebook ID (or empty string)."""
+        return self.rulebook_id
 
     def _cleanup(self) -> None:
         """Cancel pending waits and unregister from connection."""
