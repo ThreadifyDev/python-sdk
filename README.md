@@ -37,22 +37,10 @@ async def main():
         return
 
     try:
-        thread = await conn.thread("order:ORD-123", {
-            "label": "Order ORD-123",
-            "rulebook": "order_processing",
-            "role": "customer",
-            "refs": {"order_id": "ORD-123"},
-            "tags": ["priority"],
-        })
-
-        await thread.add_refs({"crm_id": "CRM-456"})
-        
-        # Easy chaining!
-        await (
-            thread.step("order_received")
-            .add_context({"orderId": "ORD-123"})
-            .success("Order accepted")
-        )
+        async with conn.step("order:ORD-123", "order_received") as ctx:
+            ctx.add_context({"items": 2})
+            ctx.success("Order accepted")
+        print(ctx.result.thread_id)
     except Exception as e:
         logging.error(f"Error in thread: {e}")
     finally:
@@ -64,6 +52,95 @@ if __name__ == "__main__":
 ```
 
 The Engine URL is the first argument and is required: Threadify is self-hosted, so there is no default Engine. Use the URL from **Settings → Engine**. WebSocket and GraphQL paths are derived from it, including reverse-proxy prefixes.
+
+## Record a step
+
+Wrap work in `async with`. You can omit `as ctx` when the operation needs
+no custom fields or messages.
+
+```python
+async with conn.step("order:ORD-123", "charge"):
+    payment = await charge(order)
+```
+
+The SDK starts timing on entry. It sends a single request on exit with the
+completed step, including any sub-steps. A string always names an application
+key. The Engine creates or resumes that thread when it receives the report.
+To target an existing internal ID, use `conn.step({"thread_id": id}, "charge")`.
+That form requires write access and cannot create a thread.
+
+Use an existing thread handle when you need to ask permission before acting.
+The block consumes a matching `can()` grant on entry. A step on the same connection
+can also use that grant by key or explicit ID without another network lookup.
+An invitation to a different team never claims a matching local key.
+
+```python
+thread = await conn.thread("order:ORD-123")
+async with thread.step("charge") as ctx:
+    ctx.idempotency_key(attempt_id)
+    async with ctx.step("check_stock") as child:
+        stock = await check_stock(order)
+        child.add_context({"items": stock.count})
+
+    payment = await charge(order)
+    if payment.declined:
+        ctx.failed("Card declined")
+    else:
+        ctx.add_context({"payment_id": payment.id})
+        ctx.success("Payment received")
+
+print(ctx.result.status)
+```
+
+- Normal exit (including an early return) records success. `ctx.success()`,
+  `ctx.failed()` and `ctx.error()` set the local outcome and optional message
+  or metadata dictionary. These calls are synchronous. Only leaving the outer
+  block sends the report.
+- An uncaught exception or cancellation records `error` and propagates.
+  The default message is `Operation errored`. Set a safe message with
+  `ctx.failed()` or `ctx.error()` to override it. The SDK never copies exception
+  details or return values into a report.
+- `ctx.add_context({...})` merges fields and converts values to strings.
+  One level of `ctx.step(name)` measures child operations. A child exception
+  marks that child failed. If the parent handles the exception it can still
+  succeed. Use `ctx.sub_step(name, data, status)` to attach an event you
+  already measured. Finish all children inside their parent block.
+- Read `ctx.result` after acknowledgement for the thread ID, step ID, status,
+  idempotency key, duplicate flag, and optional validation. A reporting error
+  propagates on normal exit and never replays the operation. If the block also
+  raised, the operation's exception takes priority and `ctx.report_error`
+  holds the reporting error.
+- `conn.step(key, name, thread={"rulebook": "orders"}, service_name="checkout")`
+  can supply creation defaults (`StepThreadOptions`) and a service name. Both forms support
+  `wait_for=True` and `timeout=10` in seconds. A keyed report requires an
+  Engine that accepts `threadKey` on step events. The SDK never retries by
+  opening or joining a thread.
+
+`await conn.close(timeout=5)` gives active blocks and pending requests up to
+five seconds to finish. Work still running when the connection closes can no
+longer report. Close the connection after leaving the block.
+
+## Run a step only when Threadify triggers it
+
+Register the callback once on the shared connection at startup. In a rulebook,
+call `ctx.triggerStep("send_receipt", { orderId })` to queue it. The SDK runs
+the callback on dispatch and checkpoints `send_receipt` when it succeeds.
+
+```python
+from threadify import Threadify, step
+
+@step("send_receipt", trigger_only=True)
+async def send_receipt(ctx):
+    await email_receipt(ctx.input["orderId"], idempotency_key=ctx.run.id)
+    ctx.success("Receipt sent")
+
+async def connect_orders(engine_url, api_key):
+    return await Threadify.connect(
+        engine_url, api_key, service_name="orders", steps=[send_receipt]
+    )
+```
+
+At startup, await `connect_orders(engine_url, api_key)` and keep its connection open. Use `ctx.failed` for a permanent rejection. Inside the callback, `await ctx.step(name, fn)` saves an additional checkpoint. See the [matching rulebook](https://docs.threadify.dev/core-concepts/jobs/app-jobs#trigger-it-from-a-rule).
 
 ## Native gRPC
 
@@ -80,7 +157,7 @@ conn = await Threadify.connect(
 
 `Threadify.create(..., transport="grpc")` and `ConnectOptions(transport="grpc")`
 work too. The default remains `"websocket"` during migration. Thread, step,
-permission and wait methods retain their API; archived reads still use GraphQL.
+permission and wait methods work over both transports. Archived reads use GraphQL.
 Failed gRPC calls never trigger a WebSocket fallback or automatic replay.
 
 The Engine ingress must support native HTTP/2 gRPC at
@@ -101,27 +178,20 @@ Generated protobuf messages ship with the package. Maintainers use
 
 ## Entity profiles
 
-Track a customer's activity across workflows by setting up a profile type with
-the [Threadify CLI](https://docs.threadify.dev/cli):
-
-```yaml
-# customers.yaml
-name: Customers
-type: [customer_id]
-description: Customer workflows
-```
+Track a customer's activity across workflows by defining a TypeScript profile
+(`@threadify/profiles`) with the [Threadify CLI](https://docs.threadify.dev/cli):
 
 ```sh
 threadify config set api-url https://threadify.example.com
 threadify login
-threadify profile-types create --file customers.yaml
-threadify profiles create --type-id TYPE_ID --ref-value CUST-001 --name 'Jane Doe'
+threadify profile init customers
+threadify profile sync threadify/profiles/customers.profile.ts --publish
 ```
 
-Use the returned profile type ID for `TYPE_ID`. Include `customer_id` in your
-thread references to connect each workflow to its customer. Threadify can also
-create profiles as matching activity arrives. Open **Entity Profiles** in the
-dashboard to explore that history and configure metrics.
+Include `customer_id` in your thread references to connect each workflow to its
+customer. Threadify creates and updates entity profiles automatically as
+matching activity arrives. See [Entity Profiles](https://docs.threadify.dev/entity-profiles/overview)
+to define metrics and dashboard views in code.
 
 ## Configuration
 
@@ -135,6 +205,7 @@ base, including any proxy prefix) and API key first, then these keyword argument
 - `max_in_flight`
 - `connect_timeout`
 - `transport` (`"websocket"` or `"grpc"`)
+- `steps` and `step_concurrency` for trigger-only steps
 
 Example:
 
@@ -192,7 +263,8 @@ thread = await conn.thread("agent-session:123", {
 
 # A later request or another worker uses the same key without repeating options.
 thread = await conn.thread("agent-session:123")
-await thread.step("tool_call").add_context({"tool": "search"}).success()
+async with thread.step("tool_call") as ctx:
+    ctx.add_context({"tool": "search"})
 ```
 
 The optional dictionary accepts `label`, `rulebook`, `refs`, `tags`,
@@ -238,7 +310,7 @@ Example:
 def handle_notification(notification):
     if notification.is_violated:
         print(notification.message)
-
+    notification.ack()
 
 
 conn.subscribe("rule.violated", "payment_step", handle_notification)
@@ -282,8 +354,10 @@ thread = await connection.thread("order:ORD-1001")
 # Looking forward: may this step run next? Runs the rulebook's `before` rules with
 # the data the step will carry, and reserves the step for this caller.
 grant = await thread.can("charge", WaitOptions(timeout=15), context={"amount": 42})
-# Execute the permitted business operation here.
-result = await thread.step("charge").add_context({"amount": 42}).success("charged", wait_for=True, timeout=15)
+async with thread.step("charge", wait_for=True, timeout=15) as ctx:
+    ctx.add_context({"amount": 42})
+    payment = await charge(order)
+result = ctx.result
 assert result.validation.decision == "passed"
 
 # Looking back: wait until a step has happened and been judged correct
@@ -312,8 +386,8 @@ A submitted event can still be persisted after its caller times out.
 With `wait_for=True`, duplicate, violated, unavailable, and mismatched validation
 responses raise `ThreadifyError` with a stable `code`; an ordinary acknowledgement
 is not a validation result. Normal non-waiting duplicate reports keep the existing
-`StepResult.duplicate` behavior. Rulebook definitions and Gherkin are enforced by
-the Engine; SDKs select the rulebook and role rather than parsing rulebooks.
+`StepResult.duplicate` behavior. The SDK selects the rulebook and role. The Engine
+evaluates the rules and returns the verdict.
 
 ## Package CI and publishing
 

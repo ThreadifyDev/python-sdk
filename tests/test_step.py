@@ -1,271 +1,370 @@
-from unittest.mock import AsyncMock, MagicMock
+"""Scoped lifecycle, including timing, reporting failures, and operation cancellation."""
+
+import asyncio
+import json
+from importlib import import_module
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from threadify.step import ThreadStep, _fnv1a_32
+import threadify
+from threadify import Connection, StepContext, ThreadifyError, ThreadInstance
+from threadify.step import _fnv1a_32
+
+from .test_record import Engine
 
 
-def _make_thread():
-    """Create a mock ThreadInstance with a mock connection."""
-    conn = MagicMock()
-    conn.service_name = "test-service"
-    conn._wait_response = AsyncMock()
-    conn._send = AsyncMock()
-
-    thread = MagicMock()
-    thread.thread_id = "thread-001"
-    thread._conn = conn
-    thread._send = AsyncMock()
-
-    return thread
+@pytest.fixture
+async def session():
+    ws = Engine(lambda req: {"threadId": "t1", "stepId": "s1"})
+    conn = Connection(ws, "key", "orders", "http://unused/graphql")
+    try:
+        yield ws, conn, ThreadInstance(conn, "t1")
+    finally:
+        await conn.close()
 
 
-class TestThreadStepFluent:
-    def test_chaining(self):
-        thread = _make_thread()
-        step = ThreadStep("order_placed", thread, "test-svc")
-        result = step.add_context({"orderId": "ORD-1", "amount": "99.99"})
-        assert result is step  # Fluent returns self.
-        assert step.context == {"orderId": "ORD-1", "amount": "99.99"}
-
-    def test_add_context_converts_to_strings(self):
-        thread = _make_thread()
-        step = ThreadStep("s", thread, "svc")
-        step.add_context({"count": 42, "active": True})
-        ctx = step.context
-        assert ctx["count"] == "42"
-        assert ctx["active"] == "True"
-
-    def test_add_context_none(self):
-        thread = _make_thread()
-        step = ThreadStep("s", thread, "svc")
-        step.add_context(None)
-        assert step.context == {}
+async def test_manual_and_record_apis_are_removed(session):
+    ws, conn, thread = session
+    assert not hasattr(threadify, "ThreadStep")
+    assert not hasattr(conn, "record")
+    for scope in [thread.step("pay"), conn.step("k", "pay")]:
+        for old in ("add_context", "success", "failed", "error", "stop"):
+            assert not hasattr(scope, old)
+    assert not ws.sent
 
 
-class TestIdempotencyKey:
-    def test_manual_key(self):
-        thread = _make_thread()
-        step = ThreadStep("s", thread, "svc")
-        step.idempotency_key("custom-key")
-        key = step._generate_idempotency_key()
-        assert key == "custom-key"
+async def test_scoped_step_sends_one_completed_event_on_early_return(session, monkeypatch):
+    ws, _, thread = session
+    clock = Mock(side_effect=["2026-01-01T00:00:00Z", "2026-01-01T00:00:04Z"])
+    monkeypatch.setattr(import_module("threadify.step"), "now_iso", clock)
+    scope = thread.step("charge")
+    entered = []
+    clock.assert_not_called()
 
-    def test_auto_key_deterministic(self):
-        thread = _make_thread()
-        step1 = ThreadStep("order_placed", thread, "svc")
-        step1.add_context({"orderId": "ORD-123", "amount": "99.99"})
+    async def charge():
+        async with scope as ctx:
+            entered.append(ctx)
+            assert isinstance(ctx, StepContext)
+            assert ctx.result is None and ctx.status == "in_progress"
+            ctx.add_context({"amount": 12, "flag": False})
+            ctx.add_context({"flag": True})
+            ctx.success({"message": "charged", "extra": [2, 3]})
+            snapshot = ctx.context
+            snapshot["flag"] = "ignored"
+            await asyncio.sleep(0)
+            assert not ws.sent
+            return "private-value"
 
-        step2 = ThreadStep("order_placed", thread, "svc")
-        step2.add_context({"amount": "99.99", "orderId": "ORD-123"})  # Different order.
-
-        k1 = step1._generate_idempotency_key()
-        k2 = step2._generate_idempotency_key()
-        assert k1 == k2, "Same name + same context (different order) should produce same key"
-
-    def test_auto_key_format(self):
-        thread = _make_thread()
-        step = ThreadStep("order_placed", thread, "svc")
-        step.add_context({"foo": "bar"})
-        key = step._generate_idempotency_key()
-        assert len(key) == 8
-        int(key, 16)  # Should be valid hex.
-
-    def test_empty_key_sets_error(self):
-        thread = _make_thread()
-        step = ThreadStep("s", thread, "svc")
-        returned = step.idempotency_key("")
-        assert returned is step
-        assert step._error is not None
-
-    def test_whitespace_key_sets_error(self):
-        thread = _make_thread()
-        step = ThreadStep("s", thread, "svc")
-        returned = step.idempotency_key("   ")
-        assert returned is step
-        assert step._error is not None
-
-
-class TestFNV1a:
-    def test_known_values(self):
-        # FNV-1a 32-bit for empty string.
-        assert _fnv1a_32(b"") == 0x811C9DC5
-
-    def test_deterministic(self):
-        assert _fnv1a_32(b"hello") == _fnv1a_32(b"hello")
-
-    def test_different_inputs(self):
-        assert _fnv1a_32(b"a") != _fnv1a_32(b"b")
+    assert await charge() == "private-value"
+    assert ws.actions() == ["recordThreadEvent"]
+    event = ws.sent[0]
+    assert event["threadId"] == "t1" and "threadKey" not in event
+    assert event["stepName"] == "charge" and event["serviceName"] == "orders"
+    assert event["startedAt"] == "2026-01-01T00:00:00Z"
+    assert event["finishedAt"] == "2026-01-01T00:00:04Z"
+    assert event["context"] == {"amount": "12", "flag": "True"}
+    assert event["threadify_metadata"] == {"message": "charged", "extra": [2, 3]}
+    assert "private-value" not in json.dumps(event)
+    assert event["status"] == "success"
+    ctx = entered[0]
+    assert ctx.status == ctx.result.status == "success"
+    assert ctx.result.timestamp == event["finishedAt"]
+    assert ctx.result.step_id == "s1"
+    for mutate in (lambda: ctx.add_context({}), ctx.success, lambda: ctx.idempotency_key("k")):
+        with pytest.raises(RuntimeError, match="exited"):
+            mutate()
+    with pytest.raises(RuntimeError, match="exited"):
+        async with ctx.step("late"):
+            pytest.fail("late child executed")
 
 
-class TestSubSteps:
-    def test_sub_step_success(self):
-        thread = _make_thread()
-        step = ThreadStep("main", thread, "svc")
-        step.sub_step("sub1", {"data": "val"}, "success")
-        assert len(step._sub_steps) == 1
-        assert step._sub_steps[0].name == "sub1"
-        assert step._sub_steps[0].status == "success"
-
-    def test_sub_step_failed(self):
-        thread = _make_thread()
-        step = ThreadStep("main", thread, "svc")
-        step.sub_step("sub1", status="failed")
-        assert step._sub_steps[0].status == "failed"
-
-    def test_sub_step_invalid_status(self):
-        thread = _make_thread()
-        step = ThreadStep("main", thread, "svc")
-        returned = step.sub_step("sub1", status="invalid")
-        assert returned is step
-        assert step._error is not None
-
-    def test_sub_step_empty_name(self):
-        thread = _make_thread()
-        step = ThreadStep("main", thread, "svc")
-        returned = step.sub_step("")
-        assert returned is step
-        assert step._error is not None
+@pytest.mark.parametrize("target", ["order:123", {"thread_id": "t1"}, None])
+@pytest.mark.parametrize("outcome", ["auto", "success", "failed", "error"])
+async def test_scoped_outcomes_are_local_until_exit(session, target, outcome):
+    ws, conn, thread = session
+    async with conn.step(target, "charge") if target else thread.step("charge") as ctx:
+        if outcome != "auto":
+            getattr(ctx, outcome)("details")
+        ctx.add_context({"late": 42})
+        assert not ws.sent
+    [event] = ws.sent
+    assert event["context"] == {"late": "42"}
+    if outcome == "auto":
+        assert event["status"] == ctx.result.status == "success"
+        assert "threadify_metadata" not in event
+    else:
+        assert event["status"] == ctx.result.status == outcome
+        assert event["threadify_metadata"] == {"message": "details"}
 
 
-class TestStepStatusMethods:
-    @pytest.mark.asyncio
-    async def test_success(self):
-        thread = _make_thread()
-        thread._conn._wait_response.return_value = {
-            "action": "recordThreadEvent",
-            "status": "success",
-        }
+@pytest.mark.parametrize("mark", ["success", "failed", "error", None])
+async def test_escaping_exception_takes_priority_without_leaking_data(session, mark):
+    ws, conn, _ = session
+    original = LookupError("secret-card-data")
+    with pytest.raises(LookupError) as caught:
+        async with conn.step("order:123", "charge") as ctx:
+            if mark:
+                getattr(ctx, mark)("chosen")
+            raise original
+    assert caught.value is original
+    [event] = ws.sent
+    assert event["status"] == ctx.result.status == "error"
+    expected = "chosen" if mark in ("failed", "error") else "Operation errored"
+    assert event["threadify_metadata"] == {"message": expected}
+    assert "secret-card-data" not in json.dumps(event)
 
-        step = ThreadStep("order_placed", thread, "svc")
-        step.add_context({"orderId": "ORD-1"})
-        result = await step.success("Order received")
 
-        assert result.step_name == "order_placed"
-        assert result.status == "success"
-        assert result.thread_id == "thread-001"
-        assert result.duplicate is False
-        assert len(result.idempotency_key) == 8
+async def test_cancelled_task_reports_once_and_stays_cancelled(session):
+    ws, _, thread = session
+    started = asyncio.Event()
 
-    @pytest.mark.asyncio
-    async def test_failed(self):
-        thread = _make_thread()
-        thread._conn._wait_response.return_value = {
-            "action": "recordThreadEvent",
-            "status": "success",
-        }
+    async def operation():
+        async with thread.step("slow"):
+            started.set()
+            await asyncio.Event().wait()
 
-        step = ThreadStep("payment", thread, "svc")
-        result = await step.failed("Insufficient funds")
+    task = asyncio.create_task(operation())
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert task.cancelled()
+    [report] = ws.sent
+    assert report["status"] == "error"
 
-        assert result.status == "failed"
 
-    @pytest.mark.asyncio
-    async def test_error(self):
-        thread = _make_thread()
-        thread._conn._wait_response.return_value = {
-            "action": "recordThreadEvent",
-            "status": "success",
-        }
+async def test_reporting_failure_cannot_reclassify_work_or_mask_its_exception(session):
+    ws, conn, _ = session
+    ws.respond = lambda q: {"status": "error", "message": "cannot write"}
+    with pytest.raises(ThreadifyError) as report_err:
+        async with conn.step("k", "sent") as ctx:
+            ctx.idempotency_key("stable")
+    assert ctx.result is None
+    assert report_err.value is ctx.report_error
+    assert report_err.value.idempotency_key == "stable"
+    assert [q["status"] for q in ws.sent] == ["success"]
+    operation_error = ValueError("operation failed")
+    with pytest.raises(ValueError) as caught:
+        async with conn.step("k", "error") as ctx:
+            raise operation_error
+    assert caught.value is operation_error
+    assert isinstance(ctx.report_error, ThreadifyError)
+    assert [q["status"] for q in ws.sent] == ["success", "error"]
 
-        step = ThreadStep("api_call", thread, "svc")
-        result = await step.error("Timeout")
 
-        assert result.status == "error"
+async def test_substeps_are_batched_and_do_not_decide_parent_status(session):
+    ws, conn, _ = session
+    async with conn.step("k", "payment") as ctx:
+        async with ctx.step("verify") as child:
+            child.add_context({"checked": 1})
+            child.success("ok")
+            assert not hasattr(child, "step")
+        async with ctx.step("declined") as child:
+            child.failed("declined")
+        with pytest.raises(ValueError):
+            async with ctx.step("retry") as child:
+                child.success("not final")
+                raise ValueError("secret")
+        assert not ws.sent
+    [report] = ws.sent
+    assert report["status"] == "success"
+    first, second, third = report["subSteps"]
+    assert first["status"] == "success"
+    assert first["payload"]["context"] == {"checked": "1"}
+    assert first["payload"]["message"] == "ok"
+    assert second["status"] == third["status"] == "failed"
+    assert second["payload"]["message"] == "declined"
+    assert third["payload"]["message"] == "Operation errored"
+    assert "secret" not in json.dumps(report)
+    for item in report["subSteps"]:
+        assert item["name"] and item["recordedAt"]
+        assert item["payload"]["duration"] >= 0
 
-    @pytest.mark.asyncio
-    async def test_success_with_map_data(self):
-        thread = _make_thread()
-        thread._conn._wait_response.return_value = {
-            "action": "recordThreadEvent",
-            "status": "success",
-        }
 
-        step = ThreadStep("step1", thread, "svc")
-        result = await step.success({"key": "value", "count": 42})
+async def test_uncaught_child_failure_propagates_to_parent(session):
+    ws, _, thread = session
+    original = ValueError("hidden")
+    with pytest.raises(ValueError) as caught:
+        async with thread.step("pay") as ctx:
+            async with ctx.step("verify") as child:
+                child.failed("rejected")
+                raise original
+    assert caught.value is original
+    [report] = ws.sent
+    assert report["status"] == "error"
+    [child] = report["subSteps"]
+    assert child["status"] == "failed"
+    assert child["payload"]["message"] == "rejected"
 
-        assert result.status == "success"
 
-    @pytest.mark.asyncio
-    async def test_duplicate_detection(self):
-        thread = _make_thread()
-        thread._conn._wait_response.return_value = {
-            "action": "recordThreadEvent",
-            "status": "error",
-            "message": "duplicate step",
-            "isDuplicate": True,
-        }
-
-        step = ThreadStep("order_placed", thread, "svc")
-        result = await step.success()
-
-        assert result.duplicate is True
-
-    @pytest.mark.asyncio
-    async def test_server_error(self):
-        thread = _make_thread()
-        thread._conn._wait_response.return_value = {
-            "action": "recordThreadEvent",
-            "status": "error",
-            "message": "internal server error",
-        }
-
-        step = ThreadStep("broken", thread, "svc")
-        with pytest.raises(RuntimeError, match="internal server error"):
-            await step.error()
-
-    @pytest.mark.asyncio
-    async def test_invalid_sub_step_status_raised_on_stop(self):
-        thread = _make_thread()
-        step = ThreadStep("order_placed", thread, "svc")
-        step.sub_step("sub", status="invalid")
-
-        with pytest.raises(ValueError, match="sub-step status"):
-            await step.success()
-
-    @pytest.mark.asyncio
-    async def test_invalid_idempotency_key_raised_on_stop(self):
-        thread = _make_thread()
-        step = ThreadStep("order_placed", thread, "svc")
-        step.idempotency_key("")
-
-        with pytest.raises(ValueError, match="idempotency key"):
-            await step.success()
-
-    @pytest.mark.asyncio
-    async def test_empty_step_name(self):
-        # Use the real thread.step() which now defers validation.
-        real_conn = MagicMock()
-        real_conn.service_name = "svc"
-        from threadify.thread import ThreadInstance
-
-        real_thread = ThreadInstance(real_conn, "t1")
-
-        step = real_thread.step("")
-        assert step is not None
-        assert step._error is not None
-
+async def test_step_and_child_validation(session):
+    ws, _, thread = session
+    for name in (None, 42, "", " "):
         with pytest.raises(ValueError, match="step_name"):
-            await step.success()
+            async with thread.step(name):
+                pytest.fail("invalid step started")
+    assert not ws.sent
+    async with thread.step("test") as ctx:
+        with pytest.raises(ValueError, match="step_name"):
+            async with ctx.step(""):
+                pytest.fail("invalid child started")
+        with pytest.raises(ValueError, match="sub-step status"):
+            ctx.sub_step("child", status="unknown")
+        with pytest.raises(TypeError, match="context"):
+            ctx.add_context("wrong")
+        with pytest.raises(TypeError, match="message"):
+            ctx.success(42)
+        for key in (None, 42, "", " "):
+            with pytest.raises(ValueError, match="idempotency key"):
+                ctx.idempotency_key(key)
+        assert not ws.sent
+    assert len(ws.sent) == 1
 
 
-class TestStepProperties:
-    def test_step_name(self):
-        thread = _make_thread()
-        step = ThreadStep("order_placed", thread, "svc")
-        assert step.step_name == "order_placed"
+async def test_deduplication_respects_sorted_context_and_manual_key(session):
+    _, _, thread = session
 
-    def test_initial_status(self):
-        thread = _make_thread()
-        step = ThreadStep("order_placed", thread, "svc")
-        assert step.status == "in_progress"
+    async def invoke(name, data, key=None):
+        async with thread.step(name) as ctx:
+            ctx.add_context(data)
+            if key:
+                ctx.idempotency_key(key)
+        return ctx.result.idempotency_key
 
-    def test_get_event_data(self):
-        thread = _make_thread()
-        step = ThreadStep("order_placed", thread, "svc")
-        step.add_context({"a": "b"})
-        data = step.get_event_data()
-        assert data["action"] == "recordThreadEvent"
-        assert data["stepName"] == "order_placed"
-        assert data["threadId"] == "thread-001"
-        assert "refs" not in data
+    first = await invoke("charge", {"a": 1, "b": 2})
+    assert len(first) == 8
+    assert first == await invoke("charge", {"b": 2, "a": 1})
+    assert first != await invoke("charge", {"b": 2, "a": 2})
+    assert first != await invoke("reserve", {"b": 2, "a": 1})
+    assert "my-key" == await invoke("charge", {}, "my-key")
+    assert _fnv1a_32(b"") == 0x811C9DC5
+
+
+async def test_grant_reserved_on_entry_only_after_validating_scope(session):
+    ws, _, thread = session
+    ws.respond = lambda q: {"decision": "allowed", "invocationId": q.get("invocationId")}
+    grant = await thread.can("pay")
+    with pytest.raises(ValueError):
+        async with thread.step("pay", timeout=0):
+            pytest.fail("invalid scope entered")
+    assert thread._invocation_grants["pay"] is grant
+    async with thread.step("pay") as first:
+        assert "pay" not in thread._invocation_grants
+        first.add_context({"first": True})
+        async with thread.step("pay") as second:
+            second.add_context({"second": True})
+    permission, ungranted, granted = ws.sent
+    assert permission["action"] == "can"
+    assert "invocationId" not in ungranted
+    assert granted["invocationId"] == granted["idempotencyKey"] == grant.invocation_id
+
+
+async def test_same_name_concurrent_steps_do_not_mix_context_or_results(session):
+    first_entered = asyncio.Event()
+    second_entered = asyncio.Event()
+
+    async def report(event, timeout):
+        value = event["context"]["value"]
+        if value == "1":
+            first_entered.set()
+            await second_entered.wait()
+        else:
+            second_entered.set()
+        return {"stepId": value}
+
+    _, conn, thread = session
+    conn._request = AsyncMock(side_effect=report)
+
+    async def pay(value):
+        async with thread.step("pay") as ctx:
+            ctx.add_context({"value": value})
+        return ctx.result.step_id
+
+    first = asyncio.create_task(pay(1))
+    await first_entered.wait()
+    assert await pay(2) == "2"
+    assert await first == "1"
+
+
+@pytest.mark.parametrize("target", [" order:one ", {"thread_id": "t1"}])
+async def test_connection_scope_reserves_known_grant_on_entry_without_resolving_again(
+    session, target
+):
+    ws, conn, _ = session
+
+    def reply(q):
+        if q["action"] == "can":
+            return {"decision": "allowed", "invocationId": q["invocationId"]}
+        return {"threadId": "t1", "threadKey": q.get("threadKey"), "stepId": "s"}
+
+    ws.respond = reply
+    scope = conn.step(target, "pay")
+    handle = await conn.thread("order:one")
+    grant = await handle.can("pay")
+    async with scope:
+        assert "pay" not in handle._invocation_grants
+        assert ws.actions() == ["thread", "can"]
+    assert ws.actions() == ["thread", "can", "recordThreadEvent"]
+    event = ws.sent[-1]
+    assert event["invocationId"] == event["idempotencyKey"] == grant.invocation_id
+    if isinstance(target, dict):
+        assert event["threadId"] == "t1" and "threadKey" not in event
+    else:
+        assert event["threadKey"] == "order:one" and "threadId" not in event
+    async with conn.step(target, "pay"):
+        pass
+    assert "invocationId" not in ws.sent[-1]
+
+
+async def test_keyed_scope_ignores_matching_key_from_another_team(session):
+    ws, conn, _ = session
+
+    def reply(q):
+        if q["action"] == "can":
+            return {"decision": "allowed", "invocationId": q["invocationId"]}
+        return {
+            "threadId": "peer" if q["action"] == "joinThread" else "ours",
+            "threadKey": "shared",
+        }
+
+    ws.respond = reply
+    ours = await conn.thread("shared")
+    peer = await conn.join(token="invite")
+    grant = await ours.can("pay")
+    other = await peer.can("pay")
+    async with conn.step("shared", "pay"):
+        pass
+    assert ws.sent[-1]["invocationId"] == grant.invocation_id
+    assert peer._invocation_grants["pay"] is other
+    peer._cleanup()
+    assert conn._thread_ids_by_key["shared"] == "ours"
+    ours._cleanup()
+    assert "shared" not in conn._thread_ids_by_key
+
+
+@pytest.mark.parametrize("by_key", [True, False])
+async def test_close_waits_for_open_scope_before_first_send(session, by_key):
+    ws, conn, thread = session
+    async with conn.step("order:one", "pay") if by_key else thread.step("pay") as ctx:
+        closing = asyncio.create_task(conn.close(timeout=1))
+        # Let close reach its idle check while the step has yet to send anything.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not ws.sent and not closing.done()
+        ctx.success("paid")
+    await closing
+    assert ctx.result.step_id == "s1"
+    assert ws.actions() == ["recordThreadEvent", "closeConnection"]
+    assert conn._in_flight == 0
+
+
+async def test_close_timeout_does_not_cancel_user_code_or_replay_step(session):
+    ws, conn, _ = session
+    with pytest.raises(ConnectionError):
+        async with conn.step("order:one", "pay") as ctx:
+            await asyncio.wait_for(conn.close(timeout=0.01), 1)
+            ctx.success("paid")
+    assert isinstance(ctx.report_error, ConnectionError)
+    assert conn._in_flight == 0
+    assert ws.actions() == ["closeConnection"]

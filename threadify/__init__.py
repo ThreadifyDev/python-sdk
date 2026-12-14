@@ -5,16 +5,16 @@ from threadify.client import (
 from threadify.connection import Connection
 from threadify.data_retriever import ArchivedStep, ArchivedThread, DataRetriever
 from threadify.jobs import (
-    AppJobContext,
-    AppJobDefinition,
     JobLeaseLostError,
-    JobRetryOptions,
     JobRunMeta,
     JobSnapshotStep,
     JobThreadSnapshot,
     JobTriggerInfo,
     NonRetryableError,
-    job,
+    StepRetryOptions,
+    TriggeredStepContext,
+    TriggeredStepDefinition,
+    step,
 )
 from threadify.models import (
     AccessLevel,
@@ -24,16 +24,16 @@ from threadify.models import (
     InviteOptions,
     InviteResponse,
     NotificationData,
-    RecordThreadOptions,
     RefQuery,
     StepResult,
+    StepThreadOptions,
     SubStepData,
     ThreadEndResponse,
     ThreadOptions,
     WaitOptions,
 )
 from threadify.notification import Notification
-from threadify.step import DuplicateStepError, ThreadStep, is_duplicate_error
+from threadify.step import DuplicateStepError, StepContext, SubStepContext, is_duplicate_error
 from threadify.thread import ThreadInstance
 from threadify.waiting import PermissionGrant, ThreadifyError, WaitResult
 
@@ -45,7 +45,8 @@ __all__ = [
     "ThreadifyFactory",
     "Connection",
     "ThreadInstance",
-    "ThreadStep",
+    "StepContext",
+    "SubStepContext",
     "DuplicateStepError",
     "is_duplicate_error",
     "Notification",
@@ -53,7 +54,7 @@ __all__ = [
     "ArchivedThread",
     "ArchivedStep",
     "ConnectOptions",
-    "RecordThreadOptions",
+    "StepThreadOptions",
     "StepResult",
     "SubStepData",
     "InviteOptions",
@@ -66,16 +67,16 @@ __all__ = [
     "CompleteDataOptions",
     "HistoryQueryOptions",
     "AccessLevel",
-    "AppJobContext",
-    "AppJobDefinition",
+    "TriggeredStepContext",
+    "TriggeredStepDefinition",
     "JobLeaseLostError",
-    "JobRetryOptions",
+    "StepRetryOptions",
     "JobRunMeta",
     "JobSnapshotStep",
     "JobThreadSnapshot",
     "JobTriggerInfo",
     "NonRetryableError",
-    "job",
+    "step",
 ]
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"

@@ -331,6 +331,9 @@ class TestArchivedStep:
         )
         subs = await step.sub_steps()
 
+        query = client._client.post.call_args.kwargs["json"]["query"]
+        assert "$threadId: ID!" in query
+
         assert len(subs) == 1
         assert subs[0]["name"] == "sub1"
 

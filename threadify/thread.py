@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import re
+from contextlib import AbstractAsyncContextManager
 from typing import TYPE_CHECKING, Any
+
+from threadify.step import StepContext, step_scope
 
 if TYPE_CHECKING:
     from threadify.notification import Notification
-    from threadify.step import ThreadStep
 
 from threadify.models import (
     ACTION_ADD_REFS,
@@ -51,8 +53,9 @@ class ThreadInstance:
     Usage::
 
         thread = await conn.thread("order:ORD-123", {"label": "Order 123"})
-        step = thread.step("order_placed")
-        result = await step.add_context({"orderId": "ORD-123"}).success("Order received")
+        async with thread.step("order_placed") as ctx:
+            ctx.add_context({"orderId": "ORD-123"})
+            ctx.success("Order received")
         await thread.complete("All done")
     """
 
@@ -77,27 +80,27 @@ class ThreadInstance:
         self.refs: dict[str, str] = refs or {}
         self.tags: list[str] = []  # Tags applied at thread creation (immutable)
 
-        self._steps: dict[str, Any] = {}
         self._invocation_grants: dict[str, Any] = {}
         self._pending_waits: dict[str, _PendingWait] = {}
 
-    def step(self, step_name: str) -> ThreadStep:
-        """Create a new step builder for this thread.
-
-        Args:
-            step_name: Unique name for the step.
-
-        Returns:
-            A ThreadStep builder.
-        """
-        from threadify.step import ThreadStep
-
-        s = ThreadStep(step_name, self, first_non_empty(self._conn.service_name))
-        if not step_name or not step_name.strip():
-            s._error = ValueError("step_name must be a non-empty string")
-
-        self._steps[step_name] = s
-        return s
+    def step(
+        self,
+        step_name: str,
+        *,
+        wait_for: bool = False,
+        timeout: float = 10.0,
+    ) -> AbstractAsyncContextManager[StepContext]:
+        """Time a block and report its outcome once, when the block exits."""
+        if not self.thread_id:
+            raise ValueError("thread_id must be a non-empty string")
+        return step_scope(
+            self._conn,
+            step_name,
+            {FIELD_THREAD_ID: self.thread_id},
+            handle=self,
+            wait_for=wait_for,
+            timeout=timeout,
+        )
 
     async def invite_party(self, options: InviteOptions) -> InviteResponse:
         """Create an invitation token for an external party.
@@ -323,14 +326,6 @@ class ThreadInstance:
         # Deliver notification.
         if not pw.future.done():
             pw.future.set_result(notif)
-
-    def get_step(self, step_name: str) -> Any | None:
-        """Return the step instance for the given step name, if any."""
-        return self._steps.get(step_name)
-
-    def get_all_steps(self) -> list[Any]:
-        """Return all recorded steps for this thread."""
-        return list(self._steps.values())
 
     def get_thread_id(self) -> str:
         """Return the thread ID."""

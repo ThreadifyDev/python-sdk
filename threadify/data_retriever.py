@@ -466,7 +466,7 @@ class ArchivedStep:
         """Retrieve sub-steps for this step."""
         query = f"""
             query GetStepSubSteps(
-                $threadId: String!
+                $threadId: ID!
                 $stepName: String!
                 $idempotencyKey: String
             ) {{

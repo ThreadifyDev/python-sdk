@@ -84,14 +84,15 @@ async def test_grpc_full_record_step_substeps_and_metadata():
             assert start["label"] == "Payload" and start["rulebookName"] == "flow"
             assert start["tags"] == ["one", "two"]
             payload = {"nested": {"enabled": True}, "items": [1, "two", None]}
-            result = (
-                await thread.step("rich")
-                .idempotency_key("manual-key")
-                .add_context({"amount": 42, "flag": True})
-                .sub_step("received", payload)
-                .sub_step("attempt", status="failed")
-                .success({"message": "done", "details": payload}, wait_for=True, timeout=2)
-            )
+            async with thread.step("rich", wait_for=True, timeout=2) as ctx:
+                ctx.idempotency_key("manual-key")
+                ctx.add_context({"amount": 42, "flag": True})
+                ctx.sub_step("received", payload)
+                async with ctx.step("attempt") as child:
+                    child.failed("declined")
+                ctx.success({"message": "done", "details": payload})
+                assert not any(c[0] == "RecordThreadEvent" for c in engine.calls)
+            result = ctx.result
             assert result.validation.decision == "passed"
             record = engine.find("RecordThreadEvent")[1]
             assert record["idempotencyKey"] == "manual-key"
@@ -102,14 +103,13 @@ async def test_grpc_full_record_step_substeps_and_metadata():
             assert (
                 record["startedAt"] and record["finishedAt"] and record["subSteps"][0]["recordedAt"]
             )
-            await thread.step("failed").failed("failure details")
-            await thread.step("error").error({"kind": "network"})
-            keyed = await conn.record(
+            async with thread.step("failed") as ctx:
+                ctx.failed("failure details")
+            async with thread.step("error") as ctx:
+                ctx.error({"kind": "network"})
+            async with conn.step(
                 "order:keyed",
                 "accepted",
-                context={"total": 99},
-                message={"extra": payload},
-                idempotency_key="keyed-id",
                 service_name="api",
                 thread={
                     "label": "Keyed",
@@ -120,7 +120,11 @@ async def test_grpc_full_record_step_substeps_and_metadata():
                 },
                 wait_for=True,
                 timeout=2,
-            )
+            ) as ctx:
+                ctx.add_context({"total": 99})
+                ctx.success({"extra": payload})
+                ctx.idempotency_key("keyed-id")
+            keyed = ctx.result
             assert keyed.thread_key == "order:keyed" and keyed.validation.decision == "passed"
             records = [call[1] for call in engine.calls if call[0] == "RecordThreadEvent"]
             assert records[1]["status"] == "failed"
@@ -145,7 +149,8 @@ async def test_grpc_permission_reservation_cancel_and_report():
             grant = await thread.can(
                 "reserve", WaitOptions(invocation_id="invocation-report"), context=data
             )
-            await thread.step("reserve").success()
+            async with thread.step("reserve"):
+                pass
             can_calls = [call[1] for call in engine.calls if call[0] == "Can"]
             assert can_calls[0]["context"] == data and can_calls[1]["cancel"] is True
             assert engine.find("RecordThreadEvent")[1]["invocationId"] == grant.invocation_id
@@ -224,8 +229,12 @@ async def test_grpc_duplicate_reports_domain_denial_and_transport_error():
                     await context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "quota exhausted")
 
             engine.respond = reject
-            assert (await thread.step("duplicate").success()).duplicate
-            assert (await conn.record("order:duplicate", "duplicate")).duplicate
+            async with thread.step("duplicate") as ctx:
+                pass
+            assert ctx.result.duplicate
+            async with conn.step("order:duplicate", "duplicate") as ctx:
+                pass
+            assert ctx.result.duplicate
             with pytest.raises(ThreadifyError) as denied:
                 await thread.can("denied")
             assert denied.value.code == "THREADIFY_PERMISSION_DENIED"

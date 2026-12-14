@@ -11,7 +11,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, overload
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 from threadify.models import (
     ACTION_JOB_COMPLETE,
@@ -21,7 +21,7 @@ from threadify.models import (
     ACTION_JOB_STEP_LOAD,
     ACTION_JOB_STEP_SAVE,
     ACTION_REGISTER_JOBS,
-    DEFAULT_JOB_CONCURRENCY,
+    DEFAULT_STEP_CONCURRENCY,
     FIELD_ACTION,
     FIELD_CODE,
     FIELD_CONTEXT,
@@ -29,10 +29,11 @@ from threadify.models import (
     FIELD_REFS,
     FIELD_SERVICE_NAME,
     FIELD_STEP_NAME,
-    MAX_JOB_CONCURRENCY,
-    MIN_JOB_CONCURRENCY,
+    MAX_STEP_CONCURRENCY,
+    MIN_STEP_CONCURRENCY,
     STATUS_SUCCESS,
 )
+from threadify.step import SubStepContext
 
 if TYPE_CHECKING:
     from threadify.connection import Connection
@@ -79,9 +80,7 @@ def parse_duration_ms(
         return ms
     if isinstance(value, (int, float)):
         if not math.isfinite(value) or value <= 0:
-            raise TypeError(
-                f"{label} must be a positive number of milliseconds or duration string"
-            )
+            raise TypeError(f"{label} must be a positive number of milliseconds or duration string")
         return int(math.floor(value))
     if not isinstance(value, str):
         raise TypeError(
@@ -132,8 +131,8 @@ def _freeze_value(value: Any) -> Any:
 
 
 @dataclass(frozen=True)
-class JobRetryOptions:
-    """Retry configuration for an app job."""
+class StepRetryOptions:
+    """Retry configuration for a triggered step."""
 
     attempts: int = 0
     backoff: str | int | float | timedelta | None = None
@@ -204,8 +203,8 @@ class JobRunMeta:
 
 
 @dataclass(frozen=True)
-class AppJobDefinition:
-    """Immutable app job definition passed to ``Threadify.connect(..., jobs=[...])``."""
+class TriggeredStepDefinition:
+    """Triggered step registered with ``Threadify.connect(..., steps=[...])``."""
 
     name: str
     description: str
@@ -214,7 +213,8 @@ class AppJobDefinition:
     timeout_ms: int
     retry_attempts: int
     retry_backoff_ms: int
-    run: Callable[[AppJobContext], Any]
+    run: Callable[[TriggeredStepContext], Any]
+    trigger_only: Literal[True] = field(default=True, init=False)
 
 
 def _build_thread_snapshot(data: dict[str, Any] | None) -> JobThreadSnapshot:
@@ -237,7 +237,9 @@ def _build_thread_snapshot(data: dict[str, Any] | None) -> JobThreadSnapshot:
     raw_refs = raw.get("refs") or {}
     refs = {str(k): str(v) for k, v in raw_refs.items()} if isinstance(raw_refs, dict) else {}
     raw_parent = raw.get("parentId") or refs.get("linkedThread:parent")
-    parent_id = str(raw_parent).strip() if isinstance(raw_parent, str) and raw_parent.strip() else None
+    parent_id = (
+        str(raw_parent).strip() if isinstance(raw_parent, str) and raw_parent.strip() else None
+    )
     tags = tuple(str(t) for t in (raw.get("tags") or []))
     return JobThreadSnapshot(
         id=str(raw.get("id") or ""),
@@ -265,87 +267,88 @@ def _build_trigger_info(data: dict[str, Any] | None) -> JobTriggerInfo:
 
 
 @overload
-def job(
+def step(
     name: str,
+    callback: Callable[[TriggeredStepContext], Any],
     *,
-    run: Callable[[AppJobContext], Any],
+    trigger_only: Literal[True],
     description: str = "",
     version: str | int | None = None,
     input_schema: dict[str, Any] | None = None,
     timeout: str | int | float | timedelta | None = None,
-    retries: JobRetryOptions | dict[str, Any] | None = None,
-) -> AppJobDefinition: ...
+    retries: StepRetryOptions | dict[str, Any] | None = None,
+) -> TriggeredStepDefinition: ...
 
 
 @overload
-def job(
+def step(
     name: str,
+    callback: None = None,
     *,
-    run: None = None,
+    trigger_only: Literal[True],
     description: str = "",
     version: str | int | None = None,
     input_schema: dict[str, Any] | None = None,
     timeout: str | int | float | timedelta | None = None,
-    retries: JobRetryOptions | dict[str, Any] | None = None,
-) -> Callable[[Callable[[AppJobContext], Any]], AppJobDefinition]: ...
+    retries: StepRetryOptions | dict[str, Any] | None = None,
+) -> Callable[[Callable[[TriggeredStepContext], Any]], TriggeredStepDefinition]: ...
 
 
-def job(
+def step(
     name: str,
+    callback: Callable[[TriggeredStepContext], Any] | None = None,
     *,
-    run: Callable[[AppJobContext], Any] | None = None,
+    trigger_only: Literal[True],
     description: str = "",
     version: str | int | None = None,
     input_schema: dict[str, Any] | None = None,
     timeout: str | int | float | timedelta | None = None,
-    retries: JobRetryOptions | dict[str, Any] | None = None,
-) -> AppJobDefinition | Callable[[Callable[[AppJobContext], Any]], AppJobDefinition]:
-    """Define an app job that runs in your service when triggered by a rulebook.
-
-    Can be called directly with ``run=...`` or used as a decorator::
-
-        @job("fulfill_paid_order", version="3", timeout="5m")
-        async def fulfill_paid_order(ctx: AppJobContext):
-            ...
-    """
+    retries: StepRetryOptions | dict[str, Any] | None = None,
+) -> (
+    TriggeredStepDefinition
+    | Callable[[Callable[[TriggeredStepContext], Any]], TriggeredStepDefinition]
+):
+    """Declare a step for Engine dispatch, directly or as @step(name, trigger_only=True)."""
+    if trigger_only is not True:
+        raise TypeError("step() requires trigger_only=True")
     if not isinstance(name, str) or not name.strip():
-        raise TypeError("job() needs a non-empty name")
+        raise TypeError("step() needs a non-empty name")
     trimmed = name.strip()
 
     timeout_ms = parse_duration_ms(timeout, "timeout")
     retry_attempts = 0
     retry_backoff_ms = 0
     if retries is not None:
-        if isinstance(retries, JobRetryOptions):
+        if isinstance(retries, StepRetryOptions):
             attempts = retries.attempts
             backoff = retries.backoff
         elif isinstance(retries, dict):
             attempts = retries.get("attempts", 0)
             backoff = retries.get("backoff")
         else:
-            raise TypeError(f'Job "{trimmed}" retries must be JobRetryOptions or a dict')
+            raise TypeError(f'Step "{trimmed}" retries must be StepRetryOptions or a dict')
 
         if attempts is not None and attempts != 0:
             if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 1:
-                raise TypeError(f'Job "{trimmed}" retries.attempts must be a positive integer')
+                raise TypeError(f'Step "{trimmed}" retries.attempts must be a positive integer')
             retry_attempts = attempts
         if backoff is not None:
             retry_backoff_ms = parse_duration_ms(backoff, "retries.backoff")
 
     normalized_schema: dict[str, Any] | None = None
     if input_schema is not None:
-        norm = _normalize_json(input_schema, f'Job "{trimmed}" input_schema')
+        norm = _normalize_json(input_schema, f'Step "{trimmed}" input_schema')
         if not isinstance(norm, dict):
-            raise TypeError(f'Job "{trimmed}" input_schema must be a JSON object')
+            raise TypeError(f'Step "{trimmed}" input_schema must be a JSON object')
         normalized_schema = norm
 
     version_str = str(version).strip() if version is not None else ""
     desc_str = description if isinstance(description, str) else ""
 
-    def _finish(fn: Callable[[AppJobContext], Any]) -> AppJobDefinition:
+    def _finish(fn: Callable[[TriggeredStepContext], Any]) -> TriggeredStepDefinition:
         if not callable(fn):
-            raise TypeError(f'Job "{trimmed}" needs a callable run(ctx) function')
-        return AppJobDefinition(
+            raise TypeError(f'Step "{trimmed}" needs a callable callback')
+        return TriggeredStepDefinition(
             name=trimmed,
             description=desc_str,
             version=version_str,
@@ -356,8 +359,8 @@ def job(
             run=fn,
         )
 
-    if run is not None:
-        return _finish(run)
+    if callback is not None:
+        return _finish(callback)
     return _finish
 
 
@@ -375,8 +378,8 @@ class _RunEntry:
             self.heartbeat_task.cancel()
 
 
-class AppJobContext:
-    """Execution context passed to an app job's ``run(ctx)`` function."""
+class TriggeredStepContext(SubStepContext):
+    """Step outcomes, trigger input and durable checkpoints for one attempt."""
 
     def __init__(
         self,
@@ -388,13 +391,14 @@ class AppJobContext:
         trigger: JobTriggerInfo,
         thread: JobThreadSnapshot,
     ):
+        super().__init__(entry.job_name)
         self._conn = conn
         self._entry = entry
         self._run = run
         self._input = input_data
         self._trigger = trigger
         self._thread = thread
-        self._step_seq = 0
+        self._step_seq = -1  # Slot 0 is the registered step. Child checkpoints start at 1.
 
     @property
     def run_id(self) -> str:
@@ -438,6 +442,8 @@ class AppJobContext:
             raise JobLeaseLostError("Job lease lost")
 
         trimmed_name = name.strip()
+        if self._step_seq >= 0 and trimmed_name == self.step_name:
+            raise NonRetryableError("A checkpoint cannot repeat its parent step name")
         self._step_seq += 1
         seq = self._step_seq
 
@@ -476,9 +482,7 @@ class AppJobContext:
             if custom is None:
                 context_val: dict[str, Any] = {"ok": True}
             elif not isinstance(custom, dict):
-                raise TypeError(
-                    f'ctx.step("{trimmed_name}") context() must return a dict'
-                )
+                raise TypeError(f'ctx.step("{trimmed_name}") context() must return a dict')
             else:
                 context_val = _normalize_json(custom, f'step "{trimmed_name}" context')
         elif raw_result is None:
@@ -497,18 +501,14 @@ class AppJobContext:
             raw_refs = refs(normalized_res)
             if raw_refs is not None:
                 if not isinstance(raw_refs, dict):
-                    raise TypeError(
-                        f'ctx.step("{trimmed_name}") refs() must return a string map'
-                    )
+                    raise TypeError(f'ctx.step("{trimmed_name}") refs() must return a string map')
                 refs_val = {}
                 for k, v in raw_refs.items():
                     trimmed_key = str(k).strip()
                     if not trimmed_key or v is None:
                         continue
                     lower_key = trimmed_key.lower()
-                    if lower_key.startswith("threadify.") or lower_key.startswith(
-                        "linkedthread:"
-                    ):
+                    if lower_key.startswith("threadify.") or lower_key.startswith("linkedthread:"):
                         raise ValueError(
                             f'ctx.step("{trimmed_name}") refs() cannot set reserved ref "{trimmed_key}"'
                         )
@@ -557,8 +557,8 @@ class AppJobRunner:
 
     def __init__(self, conn: Connection):
         self._conn = conn
-        self._jobs: dict[str, AppJobDefinition] = {}
-        self._concurrency: int = DEFAULT_JOB_CONCURRENCY
+        self._jobs: dict[str, TriggeredStepDefinition] = {}
+        self._concurrency: int = DEFAULT_STEP_CONCURRENCY
         self._in_flight: dict[str, _RunEntry] = {}
         self._draining: bool = False
 
@@ -568,25 +568,25 @@ class AppJobRunner:
 
     async def register(
         self,
-        jobs: Sequence[AppJobDefinition],
-        concurrency: int = DEFAULT_JOB_CONCURRENCY,
+        jobs: Sequence[TriggeredStepDefinition],
+        concurrency: int = DEFAULT_STEP_CONCURRENCY,
     ) -> list[str]:
-        if isinstance(concurrency, bool) or not isinstance(concurrency, int) or not (
-            MIN_JOB_CONCURRENCY <= concurrency <= MAX_JOB_CONCURRENCY
+        if (
+            isinstance(concurrency, bool)
+            or not isinstance(concurrency, int)
+            or not (MIN_STEP_CONCURRENCY <= concurrency <= MAX_STEP_CONCURRENCY)
         ):
             raise ValueError(
-                f"job_concurrency must be an integer between {MIN_JOB_CONCURRENCY} and {MAX_JOB_CONCURRENCY}"
+                f"step_concurrency must be an integer between {MIN_STEP_CONCURRENCY} and {MAX_STEP_CONCURRENCY}"
             )
 
-        local_map: dict[str, AppJobDefinition] = {}
+        local_map: dict[str, TriggeredStepDefinition] = {}
         specs: list[dict[str, Any]] = []
         for definition in jobs:
-            if not isinstance(definition, AppJobDefinition):
-                raise TypeError("Every entry in jobs must be created with job(...)")
+            if not isinstance(definition, TriggeredStepDefinition):
+                raise TypeError("Every entry in steps must be created with step(...)")
             if definition.name in local_map:
-                raise ValueError(
-                    f'Duplicate job name "{definition.name}" passed to connect()'
-                )
+                raise ValueError(f'Duplicate step name "{definition.name}" passed to connect()')
             local_map[definition.name] = definition
 
             spec: dict[str, Any] = {"name": definition.name}
@@ -657,9 +657,7 @@ class AppJobRunner:
 
         if len(self._in_flight) >= self._concurrency:
             asyncio.ensure_future(
-                self._send_release(
-                    str(run_id), str(lease_token), "worker at concurrency limit"
-                )
+                self._send_release(str(run_id), str(lease_token), "worker at concurrency limit")
             )
             return
 
@@ -671,9 +669,7 @@ class AppJobRunner:
             else _DEFAULT_HEARTBEAT_INTERVAL_MS / 1000.0
         )
 
-        entry.heartbeat_task = asyncio.ensure_future(
-            self._heartbeat_loop(entry, hb_interval)
-        )
+        entry.heartbeat_task = asyncio.ensure_future(self._heartbeat_loop(entry, hb_interval))
         entry.task = asyncio.ensure_future(self._run_wrapper(definition, msg, entry))
         self._in_flight[entry.run_id] = entry
 
@@ -700,7 +696,7 @@ class AppJobRunner:
             return
 
     async def _run_wrapper(
-        self, definition: AppJobDefinition, msg: dict[str, Any], entry: _RunEntry
+        self, definition: TriggeredStepDefinition, msg: dict[str, Any], entry: _RunEntry
     ) -> None:
         try:
             await self._execute_run(definition, msg, entry)
@@ -712,19 +708,33 @@ class AppJobRunner:
             self._in_flight.pop(entry.run_id, None)
 
     async def _execute_run(
-        self, definition: AppJobDefinition, msg: dict[str, Any], entry: _RunEntry
+        self, definition: TriggeredStepDefinition, msg: dict[str, Any], entry: _RunEntry
     ) -> None:
         attempt_raw = msg.get("attempt")
-        attempt = int(attempt_raw) if isinstance(attempt_raw, (int, float)) and attempt_raw > 0 else 1
+        attempt = (
+            int(attempt_raw) if isinstance(attempt_raw, (int, float)) and attempt_raw > 0 else 1
+        )
         version_raw = msg.get("version")
-        version = str(version_raw) if version_raw is not None and str(version_raw) != "" else definition.version
+        version = (
+            str(version_raw)
+            if version_raw is not None and str(version_raw) != ""
+            else definition.version
+        )
 
         input_raw = msg.get("input")
-        input_data = _freeze_value(copy.deepcopy(input_raw)) if isinstance(input_raw, dict) else MappingProxyType({})
-        trigger = _build_trigger_info(msg.get("trigger") if isinstance(msg.get("trigger"), dict) else None)
-        thread_snap = _build_thread_snapshot(msg.get("thread") if isinstance(msg.get("thread"), dict) else None)
+        input_data = (
+            _freeze_value(copy.deepcopy(input_raw))
+            if isinstance(input_raw, dict)
+            else MappingProxyType({})
+        )
+        trigger = _build_trigger_info(
+            msg.get("trigger") if isinstance(msg.get("trigger"), dict) else None
+        )
+        thread_snap = _build_thread_snapshot(
+            msg.get("thread") if isinstance(msg.get("thread"), dict) else None
+        )
 
-        ctx = AppJobContext(
+        ctx = TriggeredStepContext(
             conn=self._conn,
             entry=entry,
             run=JobRunMeta(id=entry.run_id, attempt=attempt, version=version),
@@ -733,10 +743,25 @@ class AppJobRunner:
             thread=thread_snap,
         )
 
+        async def invoke() -> Any:
+            try:
+                output = definition.run(ctx)
+                if inspect.isawaitable(output):
+                    output = await output
+            except BaseException:
+                ctx._finish(True)
+                raise
+            ctx._finish(False)
+            if ctx.status == "failed":
+                raise NonRetryableError(ctx._metadata.get("message") or "Step failed")
+            if ctx.status == "error":
+                raise RuntimeError(ctx._metadata.get("message") or "Operation errored")
+            return output
+
         try:
-            output = definition.run(ctx)
-            if inspect.isawaitable(output):
-                output = await output
+            output = await ctx.step(
+                definition.name, invoke, context=lambda _: {**ctx.context, **ctx._metadata}
+            )
             if entry.lease_lost:
                 return
             complete_msg: dict[str, Any] = {
@@ -759,13 +784,9 @@ class AppJobRunner:
                 getattr(exc, "non_retryable", False)
             )
             message = str(exc) or exc.__class__.__name__
-            await self._send_fail(
-                entry.run_id, entry.lease_token, message, not is_non_retryable
-            )
+            await self._send_fail(entry.run_id, entry.lease_token, message, not is_non_retryable)
 
-    async def _send_fail(
-        self, run_id: str, lease_token: str, error: str, retryable: bool
-    ) -> None:
+    async def _send_fail(self, run_id: str, lease_token: str, error: str, retryable: bool) -> None:
         if not self._conn.is_connected:
             return
         try:

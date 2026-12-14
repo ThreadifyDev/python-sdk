@@ -12,9 +12,9 @@ DEFAULT_WAIT_TIMEOUT = 5.0
 DEFAULT_MAX_IN_FLIGHT = 10
 MIN_MAX_IN_FLIGHT = 1
 MAX_MAX_IN_FLIGHT = 100
-DEFAULT_JOB_CONCURRENCY = 10
-MIN_JOB_CONCURRENCY = 1
-MAX_JOB_CONCURRENCY = 100
+DEFAULT_STEP_CONCURRENCY = 10
+MIN_STEP_CONCURRENCY = 1
+MAX_STEP_CONCURRENCY = 100
 DEFAULT_PROCESSED_MAX_SIZE = 10_000
 
 # Protocol actions
@@ -142,16 +142,16 @@ class ConnectOptions:
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT
     logger: logging.Logger | None = None
     transport: str = "websocket"
-    jobs: list[Any] = field(default_factory=list)
-    job_concurrency: int = DEFAULT_JOB_CONCURRENCY
+    steps: list[Any] = field(default_factory=list)
+    step_concurrency: int = DEFAULT_STEP_CONCURRENCY
 
     def with_defaults(self) -> "ConnectOptions":
         if self.max_in_flight == 0:
             self.max_in_flight = DEFAULT_MAX_IN_FLIGHT
         if self.connect_timeout == 0:
             self.connect_timeout = DEFAULT_CONNECT_TIMEOUT
-        if self.job_concurrency == 0:
-            self.job_concurrency = DEFAULT_JOB_CONCURRENCY
+        if self.step_concurrency == 0:
+            self.step_concurrency = DEFAULT_STEP_CONCURRENCY
         return self
 
     def validate(self) -> None:
@@ -161,21 +161,23 @@ class ConnectOptions:
             raise ValueError(
                 f"max_in_flight must be between {MIN_MAX_IN_FLIGHT} and {MAX_MAX_IN_FLIGHT}"
             )
-        if isinstance(self.job_concurrency, bool) or not isinstance(self.job_concurrency, int) or not (
-            MIN_JOB_CONCURRENCY <= self.job_concurrency <= MAX_JOB_CONCURRENCY
+        if (
+            isinstance(self.step_concurrency, bool)
+            or not isinstance(self.step_concurrency, int)
+            or not (MIN_STEP_CONCURRENCY <= self.step_concurrency <= MAX_STEP_CONCURRENCY)
         ):
             raise ValueError(
-                f"job_concurrency must be an integer between {MIN_JOB_CONCURRENCY} and {MAX_JOB_CONCURRENCY}"
+                f"step_concurrency must be an integer between {MIN_STEP_CONCURRENCY} and {MAX_STEP_CONCURRENCY}"
             )
-        if self.jobs:
-            from threadify.jobs import AppJobDefinition
+        if self.steps:
+            from threadify.jobs import TriggeredStepDefinition
 
             seen: set[str] = set()
-            for item in self.jobs:
-                if not isinstance(item, AppJobDefinition):
-                    raise TypeError("Every entry in jobs must be created with job(...)")
+            for item in self.steps:
+                if not isinstance(item, TriggeredStepDefinition):
+                    raise TypeError("Every entry in steps must be created with step(...)")
                 if item.name in seen:
-                    raise ValueError(f'Duplicate job name "{item.name}"')
+                    raise ValueError(f'Duplicate step name "{item.name}"')
                 seen.add(item.name)
 
 
@@ -382,8 +384,8 @@ class ThreadOptions(TypedDict, total=False):
     role: str
 
 
-class RecordThreadOptions(TypedDict, total=False):
-    """Creation defaults for Connection.record(); resuming keeps stored values."""
+class StepThreadOptions(TypedDict, total=False):
+    """Creation defaults for Connection.step(). Resuming keeps stored values."""
 
     label: str
     rulebook: str

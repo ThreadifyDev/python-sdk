@@ -6,10 +6,12 @@ import json
 import logging
 import math
 from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager
 from typing import TYPE_CHECKING, Any
 
 from threadify.grpc_transport import GRPCTransport
 from threadify.jobs import AppJobRunner
+from threadify.step import StepContext, step_scope
 
 if TYPE_CHECKING:
     from threadify.data_retriever import ArchivedThread, DataRetriever
@@ -34,8 +36,6 @@ from threadify.models import (
     FIELD_ACTION,
     FIELD_CODE,
     FIELD_EVENT_TYPES,
-    FIELD_FINISHED_AT,
-    FIELD_IDEMPOTENCY_KEY,
     FIELD_MESSAGE,
     FIELD_NOTIFICATION,
     FIELD_NOTIFICATION_ID,
@@ -46,19 +46,15 @@ from threadify.models import (
     FIELD_ROLE,
     FIELD_RULEBOOK_NAME,
     FIELD_SERVICE_NAME,
-    FIELD_STARTED_AT,
     FIELD_STATUS,
     FIELD_STEP_NAME,
     FIELD_TAGS,
     FIELD_THREAD_ID,
     FIELD_THREAD_ID_ACK,
     FIELD_THREAD_TOKEN,
-    STATUS_ERROR,
-    STATUS_FAILED,
     STATUS_SUCCESS,
-    RecordThreadOptions,
     RefQuery,
-    StepResult,
+    StepThreadOptions,
     ThreadOptions,
     first_non_empty,
     require_non_empty,
@@ -67,6 +63,53 @@ from threadify.models import (
 logger = logging.getLogger("threadify")
 
 NotificationHandler = Callable[["Notification"], Any]
+
+
+def _thread_key(thread_key: str) -> str:
+    if not isinstance(thread_key, str) or not thread_key.strip():
+        raise ValueError("thread_key must be a non-empty string")
+    thread_key = thread_key.strip()
+    if len(thread_key.encode("utf-8")) > 1024:
+        raise ValueError("thread_key exceeds 1024 bytes")
+    return thread_key
+
+
+def _thread_fields(
+    options: ThreadOptions | StepThreadOptions | None, *, allow_service: bool = False
+) -> dict[str, Any]:
+    """Validate and snapshot thread defaults before an operation starts."""
+    if options is None:
+        return {}
+    if not isinstance(options, dict):
+        raise TypeError("thread options must be a dictionary")
+    names = {"label": "label", "rulebook": FIELD_RULEBOOK_NAME, "role": FIELD_ROLE}
+    if allow_service:
+        names["service_name"] = FIELD_SERVICE_NAME
+    unknown = options.keys() - names.keys() - {"refs", "tags"}
+    if unknown:
+        raise TypeError(f"unknown thread options: {', '.join(sorted(unknown))}")
+    fields: dict[str, Any] = {}
+    for name, field in names.items():
+        if name in options:
+            if not isinstance(options[name], str) or not options[name].strip():
+                raise TypeError(f"{name} must be a non-empty string when supplied")
+            fields[field] = options[name]
+    if "refs" in options:
+        refs = options["refs"]
+        if not isinstance(refs, dict) or any(
+            not isinstance(key, str) or not key.strip() or not isinstance(value, str)
+            for key, value in refs.items()
+        ):
+            raise TypeError("refs must be a dictionary of strings")
+        fields[FIELD_REFS] = dict(refs)
+    if "tags" in options:
+        tags = options["tags"]
+        if not isinstance(tags, list) or any(
+            not isinstance(tag, str) or not tag.strip() for tag in tags
+        ):
+            raise ValueError("tags must be a list of non-empty strings")
+        fields[FIELD_TAGS] = list(tags)
+    return fields
 
 
 class Connection:
@@ -89,7 +132,10 @@ class Connection:
         self._logger = logger or logging.getLogger("threadify")
         self._connected = True
 
-        self._threads: dict[str, Any] = {}
+        self._threads: dict[str, ThreadInstance] = {}
+        # Only thread(key) establishes a mapping for this team. A thread joined
+        # by invitation can belong to another team with the same application key.
+        self._thread_ids_by_key: dict[str, str] = {}
 
         self._notification_handlers: dict[str, list[NotificationHandler]] = {}
         self._active_subscriptions: dict[str, list[str]] = {}
@@ -100,7 +146,7 @@ class Connection:
         self._response_wait_lock = asyncio.Lock()
         self._closed_event = asyncio.Event()
         self._requests: dict[str, asyncio.Future] = {}
-        # Operations awaiting an Engine reply; close() drains these first.
+        # Active step blocks and pending requests are drained before close().
         self._in_flight = 0
         self._idle = asyncio.Event()
         self._idle.set()
@@ -151,6 +197,7 @@ class Connection:
         finally:
             self._connected = False
             self._closed_event.set()
+            self._idle.set()  # Wake close() even if a local step is still running.
             for thread in self._threads.values():
                 for wait in thread._pending_waits.values():
                     if not wait.future.done():
@@ -339,45 +386,13 @@ class Connection:
         """
         from threadify.thread import ThreadInstance
 
-        if not isinstance(thread_key, str) or not thread_key.strip():
-            raise ValueError("thread_key must be a non-empty string")
-        thread_key = thread_key.strip()
-        if len(thread_key.encode("utf-8")) > 1024:
-            raise ValueError("thread_key exceeds 1024 bytes")
-        if options is not None and not isinstance(options, dict):
-            raise TypeError("thread options must be a dictionary")
-        opts = options or {}
-        unknown = opts.keys() - {"label", "rulebook", "refs", "tags", "service_name", "role"}
-        if unknown:
-            raise TypeError(f"unknown thread options: {', '.join(sorted(unknown))}")
-        for name in ("label", "rulebook", "service_name", "role"):
-            if name in opts and (not isinstance(opts[name], str) or not opts[name].strip()):
-                raise TypeError(f"{name} must be a non-empty string when supplied")
-        refs = opts.get("refs", {})
-        if not isinstance(refs, dict) or any(
-            not isinstance(key, str) or not key.strip() or not isinstance(value, str)
-            for key, value in refs.items()
-        ):
-            raise TypeError("refs must be a dictionary of strings")
-        tags = opts.get("tags", [])
-        if not isinstance(tags, list) or any(
-            not isinstance(tag, str) or not tag.strip() for tag in tags
-        ):
-            raise ValueError("tags must be a list of non-empty strings")
+        thread_key = _thread_key(thread_key)
         message = {
             FIELD_ACTION: "thread",
             "threadKey": thread_key,
-            FIELD_SERVICE_NAME: opts.get("service_name") or self._service_name,
+            FIELD_SERVICE_NAME: self._service_name,
+            **_thread_fields(options, allow_service=True),
         }
-        for option, field in (
-            ("label", "label"),
-            ("rulebook", FIELD_RULEBOOK_NAME),
-            ("role", FIELD_ROLE),
-            ("refs", FIELD_REFS),
-            ("tags", FIELD_TAGS),
-        ):
-            if option in opts:
-                message[field] = opts[option]
         response = await self._request(message)
         thread_id = response.get(FIELD_THREAD_ID)
         if not thread_id or response.get("threadKey") != thread_key:
@@ -387,6 +402,7 @@ class Connection:
             thread = ThreadInstance(self, thread_id)
             self._threads[thread_id] = thread
         thread.thread_key = thread_key
+        self._thread_ids_by_key[thread_key] = thread_id
         thread.label = response.get("label", "")
         thread.rulebook_id = response.get("rulebookId") or ""
         thread.rulebook_name = response.get("rulebookName") or ""
@@ -395,145 +411,43 @@ class Connection:
         thread.tags = list(response.get("tags") or [])
         return thread
 
-    async def record(
+    def step(
         self,
-        thread_key: str,
+        thread_key: str | dict[str, str],
         step_name: str,
         *,
-        status: str = STATUS_SUCCESS,
-        context: dict[str, Any] | None = None,
-        message: str | dict | None = None,
-        idempotency_key: str | None = None,
         service_name: str | None = None,
-        thread: RecordThreadOptions | None = None,
+        thread: StepThreadOptions | None = None,
         wait_for: bool = False,
         timeout: float = 10.0,
-    ) -> StepResult:
-        """Record one step on the thread named by ``thread_key``.
+    ) -> AbstractAsyncContextManager[StepContext]:
+        """Buffer one operation and send it once on exit.
 
-        The Engine creates or resumes the thread and records the step in one
-        message, so a thread can never be left without the step that caused it
-        (for example when the process closes between thread() and step()).
-        ``thread`` holds creation defaults: label, rulebook, role, refs, tags.
+        A string key creates or resumes a thread with optional creation defaults.
+        Use {"thread_id": id} to address an existing thread without creating one.
         """
-        from types import SimpleNamespace
-
-        from threadify.step import ThreadStep
-        from threadify.waiting import ThreadifyError, checked_validation, validate_timeout
-
-        if not isinstance(thread_key, str) or not thread_key.strip():
-            raise ValueError("thread_key must be a non-empty string")
-        thread_key = thread_key.strip()
-        if len(thread_key.encode("utf-8")) > 1024:
-            raise ValueError("thread_key exceeds 1024 bytes")
-        if not isinstance(step_name, str) or not step_name.strip():
-            raise ValueError("step_name must be a non-empty string")
-        if status not in (STATUS_SUCCESS, STATUS_FAILED, STATUS_ERROR):
-            raise ValueError("status must be 'success', 'failed' or 'error'")
-        if context is not None and not isinstance(context, dict):
-            raise TypeError("context must be a dictionary")
-        if thread is not None and not isinstance(thread, dict):
-            raise TypeError("thread options must be a dictionary")
-        opts = thread or {}
-        unknown = opts.keys() - {"label", "rulebook", "role", "refs", "tags"}
-        if unknown:
-            raise TypeError(f"unknown thread options: {', '.join(sorted(unknown))}")
-        for name in ("label", "rulebook", "role"):
-            if name in opts and (not isinstance(opts[name], str) or not opts[name].strip()):
-                raise TypeError(f"{name} must be a non-empty string when supplied")
-        if "refs" in opts and (
-            not isinstance(opts["refs"], dict)
-            or any(
-                not isinstance(key, str) or not key.strip() or not isinstance(value, str)
-                for key, value in opts["refs"].items()
-            )
-        ):
-            raise TypeError("refs must be a dictionary of strings")
-        if "tags" in opts and (
-            not isinstance(opts["tags"], list)
-            or any(not isinstance(tag, str) or not tag.strip() for tag in opts["tags"])
-        ):
-            raise ValueError("tags must be a list of non-empty strings")
-        validate_timeout(timeout)
-        if not self._connected:
-            raise ConnectionError("Threadify connection closed")
-
-        # Build the event exactly as thread.step(...).success() would.
-        stub = SimpleNamespace(thread_id=None, _invocation_grants={}, _conn=self)
-        step = ThreadStep(step_name.strip(), stub, service_name or self._service_name)
-        if context is not None:
-            step.add_context(context)
-        if idempotency_key is not None:
-            step.idempotency_key(idempotency_key)
-        if step._error is not None:
-            raise step._error
-        step._finalize(status, message)
-        step._event[FIELD_IDEMPOTENCY_KEY] = step._generate_idempotency_key()
-        event = {k: v for k, v in step._event.items() if k != FIELD_THREAD_ID}
-        event["threadKey"] = thread_key
-        thread_fields = {}
-        for option, field in (
-            ("label", "label"),
-            ("rulebook", FIELD_RULEBOOK_NAME),
-            ("role", FIELD_ROLE),
-            ("refs", FIELD_REFS),
-            ("tags", FIELD_TAGS),
-        ):
-            if option in opts:
-                thread_fields[field] = opts[option]
-        if thread_fields:
-            event["thread"] = thread_fields
-        if wait_for:
-            event.update(waitFor=True, timeoutMs=math.ceil(timeout * 1000))
-
-        key = event[FIELD_IDEMPOTENCY_KEY]
-        timestamp = first_non_empty(
-            event.get(FIELD_FINISHED_AT, ""), event.get(FIELD_STARTED_AT, "")
-        )
-        try:
-            acknowledgement = await self._request(event, timeout)
-        except Exception as exc:
-            exc.idempotency_key = key
-            exc.thread_key = thread_key
-            response = getattr(exc, "response", None) or {}
-            if not wait_for and getattr(exc, "is_duplicate", False):
-                return StepResult(
-                    step_name=event[FIELD_STEP_NAME],
-                    thread_id=response.get(FIELD_THREAD_ID, ""),
-                    status=status,
-                    idempotency_key=key,
-                    timestamp=timestamp,
-                    duplicate=True,
-                    thread_key=thread_key,
-                )
-            if response.get("message") == "Thread ID is required":
-                raise ThreadifyError(
-                    "THREADIFY_UNSUPPORTED_ENGINE",
-                    "This Engine does not accept threadKey on steps; "
-                    "upgrade the Engine or use thread() then step()",
-                    response=response,
-                    idempotency_key=key,
-                    thread_key=thread_key,
-                ) from exc
-            raise
-
-        validation = None
-        if wait_for:
-            step_id = acknowledgement.get("stepId")
-            if not step_id:
-                raise ThreadifyError(
-                    "THREADIFY_INVALID_WAIT_RESPONSE", "Engine did not return an event ID"
-                )
-            validation = checked_validation(acknowledgement.get("validation"), step_id)
-        return StepResult(
-            step_id=acknowledgement.get("stepId", ""),
-            validation=validation,
-            step_name=event[FIELD_STEP_NAME],
-            thread_id=acknowledgement.get(FIELD_THREAD_ID, ""),
-            status=status,
-            idempotency_key=key,
-            timestamp=timestamp,
-            thread_key=thread_key,
+        if isinstance(thread_key, dict):
+            if set(thread_key) != {"thread_id"}:
+                raise ValueError("an explicit thread ID requires only {'thread_id': id}")
+            thread_id = thread_key["thread_id"]
+            if not isinstance(thread_id, str) or not thread_id.strip():
+                raise ValueError("thread_id must be a non-empty string")
+            if thread is not None:
+                raise ValueError("thread creation options require a thread key")
+            target: dict[str, Any] = {FIELD_THREAD_ID: thread_id.strip()}
+        else:
+            target = {"threadKey": _thread_key(thread_key)}
+            if thread is not None:
+                fields = _thread_fields(thread)
+                if fields:
+                    target["thread"] = fields
+        return step_scope(
+            self,
+            step_name,
+            target,
+            service_name=service_name,
+            wait_for=wait_for,
+            timeout=timeout,
         )
 
     async def start(
@@ -716,9 +630,10 @@ class Connection:
     async def close(self, timeout: float = 5.0) -> None:
         """Close the connection.
 
-        Requests already sent (a thread() call and the step that follows it,
-        step reports, waits) get up to ``timeout`` seconds to receive their
-        replies before the Engine is asked to close.
+        Active step blocks and requests already sent get up to ``timeout``
+        seconds to finish and receive their replies before the Engine is
+        asked to close. A block still running after this deadline may be
+        unable to report its outcome.
         """
         if (
             isinstance(timeout, bool)
@@ -977,8 +892,16 @@ class Connection:
         if self._job_runner.has_jobs:
             await self._job_runner.reregister()
 
+    def _step_handle(self, target: dict[str, Any]) -> ThreadInstance | None:
+        """Find an existing handle locally, without altering the report's target."""
+        thread_id = target.get(FIELD_THREAD_ID) or self._thread_ids_by_key.get(target["threadKey"])
+        return self._threads.get(thread_id) if thread_id else None
+
     def _remove_thread(self, thread_id: str) -> None:
-        self._threads.pop(thread_id, None)
+        thread = self._threads.pop(thread_id, None)
+        if thread is not None and thread.thread_key:
+            if self._thread_ids_by_key.get(thread.thread_key) == thread_id:
+                del self._thread_ids_by_key[thread.thread_key]
 
 
 def _normalize_event(event: str) -> str:

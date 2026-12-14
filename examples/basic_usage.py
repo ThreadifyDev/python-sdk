@@ -27,14 +27,10 @@ async def main():
         # Later requests can use conn.thread("order:ORD-PY-123") without the rulebook.
         # Once completed, this key rejects writes; use a new order ID for a new order.
 
-        # 3. Record steps using the fluent API
-        await (
-            thread.step("order_received")
-            .add_context(
-                {"orderId": "ORD-PY-123", "customer": "Alice", "items": ["laptop", "mouse"]}
-            )
-            .success("Order received and validated")
-        )
+        # 3. The SDK records the completed step once when this block exits.
+        async with thread.step("order_received") as ctx:
+            ctx.add_context({"orderId": "ORD-PY-123", "items": 2})
+            ctx.success("Order received and validated")
         print("Step 'order_received' recorded.")
 
         # 4. Add some references

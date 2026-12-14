@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.7.0]
 
 ### Added
 
@@ -9,17 +9,22 @@
   server stream, and ACKs are unary. Request cancellation reaches the server;
   URL prefixes and GraphQL reads are preserved. Multi-instance ingress must
   preserve session affinity. There is no automatic downgrade or operation replay.
-
-- `threadify.mark(span, step_name, thread_key=None, context=None)` marks an
-  OpenTelemetry span as a Threadify step (`threadify.step_name`, optional
-  `threadify.thread_key` and `threadify.context.*`). Marked spans are captured
-  without ticking them in Connectors -> OpenTelemetry.
+- `StepContext`, `SubStepContext`, `StepThreadOptions`, and `is_duplicate_error`.
 
 ### Changed (breaking)
 
+- Register trigger-only steps with `@step(name, trigger_only=True)` and `steps`. Queue a run from a rulebook with `ctx.triggerStep(name, input)`.
+
+- Use `async with thread.step(name) as ctx` or `async with conn.step(key, name) as ctx`.
+  These scopes replace the manual `ThreadStep` builder and `Connection.record()`.
+  Both send one report on exit. There is no retry or separate thread lookup.
+  Set optional details with synchronous `ctx.success()`, `ctx.failed()` and
+  `ctx.error()`. Exceptions propagate after reporting. Child steps travel with
+  the parent. Read the acknowledgement and optional validation from `ctx.result`.
+
 - "Contract" is now "rulebook" everywhere, with no aliases, and needs an Engine
   with the same rename: the `contract` key in `ThreadOptions` and
-  `RecordThreadOptions` is now `rulebook`; `contract_id`, `contract_name` and
+  `StepThreadOptions` is now `rulebook`; `contract_id`, `contract_name` and
   `contract_version` on threads, notifications and archived threads are now
   `rulebook_id`, `rulebook_name` and `rulebook_version`; `get_contract_id()` is
   now `get_rulebook_id()`; `FIELD_CONTRACT_NAME` is now `FIELD_RULEBOOK_NAME`.
@@ -36,6 +41,10 @@
 
 ### Removed
 
+- In-SDK OpenTelemetry exporter (`ThreadifySpanExporter`) and `threadify.mark()`
+  (moved to standalone `threadify-otel`).
+- `ThreadStep`, `Connection.record()`, `RecordThreadOptions`, `thread.get_step()`,
+  and `thread.get_all_steps()`.
 - `thread.should()`, `thread.next()`, `thread.wait_for_validation()` and the
   `CanDecision`, `ShouldDecision`, `NextDecision` and `NextPath` types. Use
   `thread.wait_for(step_name, step_id=...)` in place of `wait_for_validation`.
@@ -44,6 +53,8 @@ Needs an Engine that supports the `can` action and looking-back `waitFor`.
 
 ### Fixed
 
+- `ArchivedStep.sub_steps()` now passes `$threadId: ID!` to match the Engine
+  GraphQL schema.
 - Normalize Engine notification sources `execution` and `validation` to SDK
   subscription names `step` and `rule`, matching the JavaScript and Go SDKs.
 

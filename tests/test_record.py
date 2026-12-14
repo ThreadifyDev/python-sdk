@@ -1,13 +1,13 @@
-"""Connection.record() and draining close() through the real WebSocket dispatcher."""
+"""Connection.step() and draining close() through the real WebSocket dispatcher."""
 
 import asyncio
 import json
 import time
 import unittest
 
-from threadify import ThreadifyError
+from threadify import StepThreadOptions, ThreadifyError
 from threadify.connection import Connection
-from threadify.step import ThreadStep
+from threadify.thread import ThreadInstance
 
 
 class Engine:
@@ -61,19 +61,21 @@ class RecordTests(unittest.IsolatedAsyncioTestCase):
         conn = self.connect(
             lambda q: {"threadId": "thread-1", "threadKey": q.get("threadKey"), "stepId": "step-1"}
         )
-        result = await conn.record(
+        async with conn.step(
             " minion-focus:start ",
             "start",
-            context={"durationMs": 12, "ok": True},
-            message="done",
-            thread={
-                "label": "minion-focus start",
-                "rulebook": "focus:2",
-                "role": "runner",
-                "refs": {"user": "u1"},
-                "tags": ["cli"],
-            },
-        )
+            thread=StepThreadOptions(
+                label="minion-focus start",
+                rulebook="focus:2",
+                role="runner",
+                refs={"user": "u1"},
+                tags=["cli"],
+            ),
+        ) as ctx:
+            ctx.add_context({"durationMs": 12, "ok": True})
+            ctx.success("done")
+            self.assertEqual(self.ws.sent, [])
+        result = ctx.result
         self.assertEqual(len(self.ws.sent), 1, "no separate thread() round trip")
         q = self.ws.sent[0]
         self.assertEqual(q["action"], "recordThreadEvent")
@@ -102,15 +104,17 @@ class RecordTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_record_uses_the_same_default_idempotency_key_as_step(self):
         conn = self.connect(lambda q: {"threadId": "t", "stepId": "s"})
-        await conn.record("k", "charge", context={"orderId": "A1"}, status="failed")
-        step = ThreadStep("charge", type("T", (), {"thread_id": "t"})(), "svc").add_context(
-            {"orderId": "A1"}
-        )
-        self.assertEqual(self.ws.sent[0]["idempotencyKey"], step._generate_idempotency_key())
+        async with conn.step("k", "charge") as ctx:
+            ctx.add_context({"orderId": "A1"})
+            ctx.failed()
+        async with ThreadInstance(conn, "t").step("charge") as ctx:
+            ctx.add_context({"orderId": "A1"})
+        self.assertEqual(self.ws.sent[0]["idempotencyKey"], ctx.result.idempotency_key)
         self.assertEqual(self.ws.sent[0]["status"], "failed")
         self.assertNotIn("thread", self.ws.sent[0])
-        await conn.record("k", "charge", idempotency_key="run-7")
-        self.assertEqual(self.ws.sent[1]["idempotencyKey"], "run-7")
+        async with conn.step("k", "charge") as ctx:
+            ctx.idempotency_key("run-7")
+        self.assertEqual(self.ws.sent[2]["idempotencyKey"], "run-7")
 
     async def test_record_reports_duplicates_without_raising(self):
         conn = self.connect(
@@ -121,7 +125,9 @@ class RecordTests(unittest.IsolatedAsyncioTestCase):
                 "threadId": "thread-1",
             }
         )
-        result = await conn.record("k", "charge")
+        async with conn.step("k", "charge") as ctx:
+            pass
+        result = ctx.result
         self.assertTrue(result.duplicate)
         self.assertEqual(result.thread_id, "thread-1")
         self.assertEqual(result.thread_key, "k")
@@ -139,7 +145,9 @@ class RecordTests(unittest.IsolatedAsyncioTestCase):
                 },
             }
         )
-        result = await conn.record("k", "charge", wait_for=True, timeout=2)
+        async with conn.step("k", "charge", wait_for=True, timeout=2) as ctx:
+            pass
+        result = ctx.result
         self.assertTrue(self.ws.sent[0]["waitFor"])
         self.assertEqual(self.ws.sent[0]["timeoutMs"], 2000)
         self.assertEqual(result.validation.decision, "passed")
@@ -154,22 +162,36 @@ class RecordTests(unittest.IsolatedAsyncioTestCase):
             }
         )
         with self.assertRaises(ThreadifyError) as caught:
-            await conn.record("done", "x")
+            async with conn.step("done", "x"):
+                pass
         self.assertIn("completed thread", str(caught.exception))
         self.assertEqual(caught.exception.thread_key, "done")
         self.assertTrue(caught.exception.idempotency_key)
         with self.assertRaises(ThreadifyError) as caught:
-            await conn.record("old", "x")
+            async with conn.step("old", "x"):
+                pass
         self.assertEqual(caught.exception.code, "THREADIFY_UNSUPPORTED_ENGINE")
+        self.assertEqual(self.ws.actions(), ["recordThreadEvent", "recordThreadEvent"])
 
     async def test_invalid_record_input_never_reaches_the_engine(self):
         conn = self.connect()
-        for key in (None, "", " ", 42, "é" * 513):
+        for key in (
+            None,
+            "",
+            " ",
+            42,
+            "é" * 513,
+            {},
+            {"thread_id": ""},
+            {"thread_id": "t", "thread_key": "k"},
+        ):
             with self.assertRaises((ValueError, TypeError)):
-                await conn.record(key, "s")
+                async with conn.step(key, "s"):
+                    self.fail("entered invalid scope")
         for name in (None, "", " "):
             with self.assertRaises(ValueError):
-                await conn.record("k", name)
+                async with conn.step("k", name):
+                    self.fail("entered invalid scope")
         bad = [
             {"status": "skipped"},
             {"context": "x"},
@@ -178,15 +200,33 @@ class RecordTests(unittest.IsolatedAsyncioTestCase):
             {"thread": {"tags": [""]}},
             {"idempotency_key": " "},
             {"timeout": 0},
+            {"service_name": ""},
+            {"wait_for": 1},
         ]
         for kwargs in bad:
             with self.assertRaises((ValueError, TypeError), msg=str(kwargs)):
-                await conn.record("k", "s", **kwargs)
+                async with conn.step("k", "s", **kwargs):
+                    self.fail("entered invalid scope")
         conn._connected = False
         with self.assertRaises(ConnectionError):
-            await conn.record("k", "s")
+            async with conn.step("k", "s"):
+                self.fail("entered disconnected scope")
         conn._connected = True
         self.assertEqual(self.ws.sent, [])
+
+    async def test_explicit_id_never_creates_joins_or_resolves_a_key(self):
+        conn = self.connect()
+        with self.assertRaises(ValueError):
+            async with conn.step({"thread_id": "id1"}, "charge", thread={"label": "invalid"}):
+                self.fail("entered invalid scope")
+        async with conn.step({"thread_id": "id1"}, "charge", service_name="payment") as ctx:
+            ctx.success("paid")
+            self.assertFalse(self.ws.sent)
+        self.assertEqual(self.ws.actions(), ["recordThreadEvent"])
+        self.assertNotIn("threadKey", self.ws.sent[0])
+        self.assertEqual(self.ws.sent[0]["threadId"], "id1")
+        self.assertEqual(self.ws.sent[0]["serviceName"], "payment")
+        self.assertEqual(ctx.result.thread_id, "id1")
 
     async def test_close_lets_in_flight_thread_and_its_step_finish_first(self):
         # The original bug: close() arrived between the thread reply and the step.
@@ -199,7 +239,9 @@ class RecordTests(unittest.IsolatedAsyncioTestCase):
 
         async def report():
             thread = await conn.thread("minion-focus:start")
-            return await thread.step("start").success()
+            async with thread.step("start") as ctx:
+                pass
+            return ctx.result
 
         reported = asyncio.create_task(report())
         await asyncio.sleep(0)  # report() has sent thread() and awaits its reply

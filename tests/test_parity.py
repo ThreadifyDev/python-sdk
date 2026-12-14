@@ -1,5 +1,6 @@
 import asyncio
 import json
+from importlib import import_module
 from unittest.mock import AsyncMock
 
 import pytest
@@ -105,7 +106,7 @@ def test_ref_map_and_filters():
 
 
 @pytest.mark.asyncio
-async def test_permission_report_and_exact_validation_preserve_times():
+async def test_permission_report_and_exact_validation_preserve_times(monkeypatch):
     ws, conn, thread = connected()
     try:
         waiting = asyncio.create_task(thread.can("charge"))
@@ -118,12 +119,18 @@ async def test_permission_report_and_exact_validation_preserve_times():
         assert not waiting.done()
         await ws.reply(req, decision="allowed", invocationId=req["invocationId"])
         grant = await waiting
-        step = thread.step("charge")
-        step._event["startedAt"] = "2020-01-01T00:00:00Z"
-        step._event["finishedAt"] = "2020-01-01T00:00:03Z"
-        report = asyncio.create_task(step.success("charged", wait_for=True))
+        times = iter(["2020-01-01T00:00:00Z", "2020-01-01T00:00:03Z"])
+        monkeypatch.setattr(import_module("threadify.step"), "now_iso", lambda: next(times))
+
+        async def charge():
+            async with thread.step("charge", wait_for=True) as ctx:
+                ctx.success("charged")
+            return ctx.result
+
+        report = asyncio.create_task(charge())
         event = await ws.sent.get()
         assert event["invocationId"] == grant.invocation_id == event["idempotencyKey"]
+        assert event["startedAt"] == "2020-01-01T00:00:00Z"
         assert event["finishedAt"] == "2020-01-01T00:00:03Z"
         assert event["waitFor"] is True
         await ws.reply(
@@ -216,8 +223,12 @@ async def test_wrong_invocation_and_duplicate_report_do_not_grant_success():
         await ws.reply(req, decision="allowed", invocationId="other")
         with pytest.raises(ThreadifyError, match="different invocation"):
             await pending
-        step = thread.step("charge")
-        pending = asyncio.create_task(step.success(wait_for=True))
+
+        async def charge():
+            async with thread.step("charge", wait_for=True):
+                pass
+
+        pending = asyncio.create_task(charge())
         req = await ws.sent.get()
         await ws.reply(req, status="error", isDuplicate=True, message="duplicate")
         with pytest.raises(ThreadifyError) as error:

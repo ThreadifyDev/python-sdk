@@ -27,8 +27,8 @@ from threadify.models import (
 
 def _copy_connect_options(src: ConnectOptions) -> ConnectOptions:
     data = {f.name: getattr(src, f.name) for f in fields(ConnectOptions)}
-    if data.get("jobs") is not None:
-        data["jobs"] = list(data["jobs"])
+    if data.get("steps") is not None:
+        data["steps"] = list(data["steps"])
     return ConnectOptions(**data)
 
 
@@ -41,8 +41,8 @@ def _build_connect_options(
     connect_timeout: float | None,
     logger: logging.Logger | None = None,
     transport: str | None = None,
-    jobs: Sequence[Any] | None = None,
-    job_concurrency: int | None = None,
+    steps: Sequence[Any] | None = None,
+    step_concurrency: int | None = None,
 ) -> ConnectOptions:
     cfg = _copy_connect_options(base) if base else ConnectOptions()
 
@@ -58,12 +58,12 @@ def _build_connect_options(
         cfg.logger = logger
     if transport is not None:
         cfg.transport = transport
-    if jobs is not None:
-        if isinstance(jobs, (str, bytes)) or not isinstance(jobs, Sequence):
-            raise TypeError("jobs must be a sequence of job(...) definitions")
-        cfg.jobs = list(jobs)
-    if job_concurrency is not None:
-        cfg.job_concurrency = job_concurrency
+    if steps is not None:
+        if isinstance(steps, (str, bytes)) or not isinstance(steps, Sequence):
+            raise TypeError("steps must be a sequence of step(...) definitions")
+        cfg.steps = list(steps)
+    if step_concurrency is not None:
+        cfg.step_concurrency = step_concurrency
 
     cfg.with_defaults()
     cfg.validate()
@@ -89,8 +89,8 @@ class Threadify:
         logger: logging.Logger | None = None,
         options: ConnectOptions | None = None,
         transport: str | None = None,
-        jobs: Sequence[Any] | None = None,
-        job_concurrency: int | None = None,
+        steps: Sequence[Any] | None = None,
+        step_concurrency: int | None = None,
     ) -> Connection:
         """Connect to your Threadify Engine.
 
@@ -108,8 +108,8 @@ class Threadify:
             connect_timeout=connect_timeout,
             logger=logger,
             transport=transport,
-            jobs=jobs,
-            job_concurrency=job_concurrency,
+            steps=steps,
+            step_concurrency=step_concurrency,
         )
 
         try:
@@ -160,9 +160,9 @@ class Threadify:
             logger=cfg.logger,
         )
 
-        if cfg.jobs:
+        if cfg.steps:
             try:
-                await conn._job_runner.register(cfg.jobs, cfg.job_concurrency)
+                await conn._job_runner.register(cfg.steps, cfg.step_concurrency)
             except BaseException:
                 await conn.close(timeout=0)
                 raise
@@ -181,8 +181,8 @@ class Threadify:
         logger: logging.Logger | None = None,
         options: ConnectOptions | None = None,
         transport: str | None = None,
-        jobs: Sequence[Any] | None = None,
-        job_concurrency: int | None = None,
+        steps: Sequence[Any] | None = None,
+        step_concurrency: int | None = None,
     ) -> ThreadifyFactory:
         engine_endpoints(engine_url)  # fail early on a missing or invalid URL
         cfg = _build_connect_options(
@@ -193,8 +193,8 @@ class Threadify:
             connect_timeout=connect_timeout,
             logger=logger,
             transport=transport,
-            jobs=jobs,
-            job_concurrency=job_concurrency,
+            steps=steps,
+            step_concurrency=step_concurrency,
         )
         return ThreadifyFactory(
             engine_url=engine_url,

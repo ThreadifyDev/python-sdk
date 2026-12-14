@@ -25,7 +25,9 @@ async def main():
                     "refs": {"parity_id": os.environ["THREADIFY_PARITY_ID"]},
                 },
             )
-            result = await thread.step("approval").success("approved", wait_for=True)
+            async with thread.step("approval", wait_for=True) as ctx:
+                ctx.success("approved")
+            result = ctx.result
             assert result.validation.decision == "passed"
             print(json.dumps({"thread_id": thread.thread_id, "step_id": result.step_id}))
         else:
@@ -34,7 +36,9 @@ async def main():
             validation = await thread.wait_for("charge", step_id=os.environ["THREADIFY_STEP_ID"])
             assert validation.decision == "passed"
             await thread.can("finish")
-            result = await thread.step("finish").success("delivered", wait_for=True)
+            async with thread.step("finish", wait_for=True) as ctx:
+                ctx.success("delivered")
+            result = ctx.result
             assert result.validation.decision == "passed"
             for _ in range(100):
                 found = await conn.get_threads_by_ref(

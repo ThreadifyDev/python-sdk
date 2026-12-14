@@ -9,13 +9,13 @@ import pytest
 import websockets
 
 from threadify import (
-    AppJobContext,
     JobLeaseLostError,
-    JobRetryOptions,
     NonRetryableError,
+    StepRetryOptions,
     Threadify,
     ThreadifyError,
-    job,
+    TriggeredStepContext,
+    step,
 )
 from threadify.grpc_transport import _request as grpc_encode_request
 from threadify.jobs import parse_duration_ms
@@ -49,8 +49,18 @@ class MockEngine:
                     )
                     continue
                 if action == "closeConnection":
+                    await ws.send(json.dumps({"action": "closeConnection", "status": "success"}))
+                    continue
+                if action == "job_step_load" and msg["seq"] == 0:
                     await ws.send(
-                        json.dumps({"action": "closeConnection", "status": "success"})
+                        json.dumps(
+                            {
+                                "action": action,
+                                "status": "success",
+                                "requestId": msg["requestId"],
+                                "hit": False,
+                            }
+                        )
                     )
                     continue
                 if self._handler is not None:
@@ -116,7 +126,8 @@ async def test_app_job_lifecycle_checkpoint_replay_and_output():
                 resp["result"] = {"id": "res-replayed", "ok": True}
             await ws.send(json.dumps(resp))
         elif action == "job_step_save":
-            save_msg = msg
+            if msg["seq"] != 0:
+                save_msg = msg
             await ws.send(
                 json.dumps(
                     {
@@ -145,15 +156,16 @@ async def test_app_job_lifecycle_checkpoint_replay_and_output():
         step1_ran = False
         step2_ran = False
 
-        @job(
+        @step(
             "fulfill_paid_order",
+            trigger_only=True,
             description="Reserve stock and dispatch",
             version="3",
             timeout="5m",
             input_schema={"type": "object", "required": ["orderId"]},
-            retries=JobRetryOptions(attempts=4, backoff="10s"),
+            retries=StepRetryOptions(attempts=4, backoff="10s"),
         )
-        async def fulfill(ctx: AppJobContext):
+        async def fulfill(ctx: TriggeredStepContext):
             nonlocal step1_ran, step2_ran
             assert ctx.run.id == "run-1"
             assert ctx.run.attempt == 2
@@ -191,8 +203,8 @@ async def test_app_job_lifecycle_checkpoint_replay_and_output():
             engine.url,
             "test-key",
             service_name="order-service",
-            jobs=[fulfill],
-            job_concurrency=5,
+            steps=[fulfill],
+            step_concurrency=5,
         )
         try:
             reg_msg = next(m for m in engine.seen if m.get("action") == "register_jobs")
@@ -244,6 +256,9 @@ async def test_app_job_lifecycle_checkpoint_replay_and_output():
             assert step2_ran is True
             assert completed_msg is not None
             assert completed_msg["result"] == {"trackingNumber": "TRK-42"}
+            roots = [m for m in engine.seen if m["action"] == "job_step_save" and m["seq"] == 0]
+            assert len(roots) == 1
+            assert roots[0]["stepName"] == "fulfill_paid_order"
             assert save_msg is not None
             assert save_msg["stepName"] == "shipment_dispatched"
             assert save_msg["privateKeys"] == ["reservationId"]
@@ -302,6 +317,7 @@ async def test_non_retryable_error_and_graceful_close_release():
 
     engine = await MockEngine(handler).start()
     try:
+
         async def fail_fn(_ctx):
             raise NonRetryableError("Out of stock")
 
@@ -309,15 +325,15 @@ async def test_non_retryable_error_and_graceful_close_release():
             slow_started.set()
             await asyncio.sleep(5)
 
-        non_retry = job("out_of_stock", run=fail_fn)
-        slow_worker = job("slow_worker", run=slow_fn)
+        non_retry = step("out_of_stock", fail_fn, trigger_only=True)
+        slow_worker = step("slow_worker", slow_fn, trigger_only=True)
 
         conn = await Threadify.connect(
             engine.url,
             "test-key",
             service_name="order-service",
-            jobs=[non_retry, slow_worker],
-            job_concurrency=4,
+            steps=[non_retry, slow_worker],
+            step_concurrency=4,
         )
 
         await engine.push(
@@ -394,14 +410,13 @@ async def test_heartbeat_lease_lost_suppresses_complete_and_fails_step():
             )
         elif action in ("job_complete", "job_fail"):
             complete_or_fail += 1
-            await ws.send(
-                json.dumps({"action": action, "status": "success", "requestId": req_id})
-            )
+            await ws.send(json.dumps({"action": action, "status": "success", "requestId": req_id}))
 
     engine = await MockEngine(handler).start()
     try:
-        @job("hb_job")
-        async def hb_job(ctx: AppJobContext):
+
+        @step("hb_job", trigger_only=True)
+        async def hb_job(ctx: TriggeredStepContext):
             nonlocal step_exc
             await _wait_until(lambda: ctx.lease_lost, desc="lease_lost flag")
             try:
@@ -412,7 +427,7 @@ async def test_heartbeat_lease_lost_suppresses_complete_and_fails_step():
                 raise
 
         conn = await Threadify.connect(
-            engine.url, "test-key", service_name="order-service", jobs=[hb_job]
+            engine.url, "test-key", service_name="order-service", steps=[hb_job]
         )
         try:
             await engine.push(
@@ -437,15 +452,19 @@ async def test_heartbeat_lease_lost_suppresses_complete_and_fails_step():
 
 @pytest.mark.asyncio
 async def test_validation_conflicts_concurrency_and_factory():
+    with pytest.raises(TypeError, match="trigger_only"):
+        step("missing", lambda _ctx: None)
+    with pytest.raises(TypeError, match="trigger_only"):
+        step("false", lambda _ctx: None, trigger_only=False)
     with pytest.raises(TypeError):
-        job("", run=lambda _ctx: None)
+        step("", lambda _ctx: None, trigger_only=True)
     assert parse_duration_ms(timedelta(seconds=30)) == 30_000
     assert parse_duration_ms("1h30m") == 5_400_000
 
-    j1 = job("dup_job", run=lambda _ctx: None)
-    j2 = job("dup_job", run=lambda _ctx: None)
-    with pytest.raises(ValueError, match="Duplicate job name"):
-        await Threadify.connect("https://engine.test", "k", jobs=[j1, j2])
+    j1 = step("dup_job", lambda _ctx: None, trigger_only=True)
+    j2 = step("dup_job", lambda _ctx: None, trigger_only=True)
+    with pytest.raises(ValueError, match="Duplicate step name"):
+        await Threadify.connect("https://engine.test", "k", steps=[j1, j2])
 
     # Engine name conflict rejects connect()
     async def conflict_handler(ws, msg):
@@ -465,7 +484,7 @@ async def test_validation_conflicts_concurrency_and_factory():
     conflict_engine = await MockEngine(conflict_handler).start()
     try:
         with pytest.raises(ThreadifyError, match="already defined as a hosted job"):
-            await Threadify.connect(conflict_engine.url, "k", jobs=[j1])
+            await Threadify.connect(conflict_engine.url, "k", steps=[j1])
     finally:
         await conflict_engine.close()
 
@@ -491,20 +510,17 @@ async def test_validation_conflicts_concurrency_and_factory():
         elif action == "job_release":
             released.append(msg["runId"])
             await ws.send(
-                json.dumps(
-                    {"action": "job_release", "status": "success", "requestId": req_id}
-                )
+                json.dumps({"action": "job_release", "status": "success", "requestId": req_id})
             )
         elif action == "job_complete":
             await ws.send(
-                json.dumps(
-                    {"action": "job_complete", "status": "success", "requestId": req_id}
-                )
+                json.dumps({"action": "job_complete", "status": "success", "requestId": req_id})
             )
 
     engine = await MockEngine(conc_handler).start()
     try:
-        @job("one_at_a_time")
+
+        @step("one_at_a_time", trigger_only=True)
         async def one_job(_ctx):
             started.set()
             await unblock.wait()
@@ -513,8 +529,8 @@ async def test_validation_conflicts_concurrency_and_factory():
             engine.url,
             "k",
             service_name="svc",
-            jobs=[one_job],
-            job_concurrency=1,
+            steps=[one_job],
+            step_concurrency=1,
         )
         conn = await factory.connect()
         try:

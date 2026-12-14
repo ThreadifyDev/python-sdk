@@ -55,6 +55,11 @@ async def main():
     async def rpc(conn, action, **fields):
         return await conn._request({"action": action, **fields}, timeout=15)
 
+    async def report(scope):
+        async with scope as ctx:
+            pass
+        return ctx.result
+
     async def rejected(awaitable, code=None):
         try:
             await awaitable
@@ -129,17 +134,20 @@ async def main():
         assert grant.decision == "allowed"
         assert (await grant.cancel()).decision == "cancelled"
         grant = await thread.can("guarded", context={"amount": 1})
-        report = await thread.step("guarded").add_context({"amount": 1}).success(wait_for=True)
-        assert report.validation.decision == "passed"
+        async with thread.step("guarded", wait_for=True) as ctx:
+            ctx.add_context({"amount": 1})
+        assert ctx.result.validation.decision == "passed"
         assert "guarded" not in thread._invocation_grants
-        result = await thread.step("received").success(wait_for=True)
+        result = await report(thread.step("received", wait_for=True))
         assert (await thread.wait_for("received", step_id=result.step_id)).decision == "passed"
         await rejected(
-            thread.step("rejected").success(wait_for=True), "THREADIFY_VALIDATION_VIOLATED"
+            report(thread.step("rejected", wait_for=True)), "THREADIFY_VALIDATION_VIOLATED"
         )
-        await thread.step("failed_step").failed("expected failure")
+        async with thread.step("failed_step") as ctx:
+            ctx.failed("expected failure")
         await rejected(thread.wait_for("failed_step"), "THREADIFY_STEP_FAILED")
-        await thread.step("error_step").error({"reason": "expected error"})
+        async with thread.step("error_step") as ctx:
+            ctx.error({"reason": "expected error"})
         await rejected(thread.wait_for("error_step"), "THREADIFY_STEP_FAILED")
         await rejected(
             thread.wait_for("missing", WaitOptions(timeout=0.15)), "THREADIFY_WAIT_TIMEOUT"
@@ -163,15 +171,15 @@ async def main():
             rich_key, {"label": "Rich", "refs": {"origin": "python"}, "tags": ["rich"]}
         )
         payload = {"number": 42, "bool": False, "nil": None, "list": [1, "two"]}
-        result = await (
-            rich.step("rich")
-            .idempotency_key("rich-once")
-            .add_context({"number": 42, "text": "é漢字"})
-            .sub_step("child", payload)
-            .success({"nested": payload})
-        )
-        duplicate = await rich.step("rich").idempotency_key("rich-once").success()
-        assert duplicate.duplicate
+        async with rich.step("rich") as ctx:
+            ctx.idempotency_key("rich-once")
+            ctx.add_context({"number": 42, "text": "é漢字"})
+            ctx.sub_step("child", payload)
+            ctx.success({"nested": payload})
+        result = ctx.result
+        async with rich.step("rich") as ctx:
+            ctx.idempotency_key("rich-once")
+        assert ctx.result.duplicate
         query = """query($id:ID!){thread(id:$id){id label refs tags steps{stepName latestStepID latestContext history{status context metadata} subSteps{name status payload recordedAt}}}}"""
 
         async def rich_data():
@@ -193,14 +201,21 @@ async def main():
         archived = await writer.get_thread(rich.thread_id)
         assert archived.id == rich.thread_id
         atomic_key = "python-record:" + suffix
-        atomic_options = {
-            "context": {"amount": 7},
-            "idempotency_key": "atomic-once",
-            "thread": {"label": "Atomic", "refs": {"source": "python"}, "tags": ["atomic"]},
-        }
-        atomic = await writer.record(atomic_key, "created", **atomic_options)
+
+        async def record_once():
+            defaults = {"label": "Atomic", "refs": {"source": "python"}, "tags": ["atomic"]}
+            async with writer.step(atomic_key, "created", thread=defaults) as ctx:
+                ctx.add_context({"amount": 7})
+                ctx.idempotency_key("atomic-once")
+            return ctx.result
+
+        atomic = await record_once()
         assert atomic.thread_id and atomic.step_id and atomic.thread_key == atomic_key
-        assert (await writer.record(atomic_key, "created", **atomic_options)).duplicate
+        assert (await record_once()).duplicate
+        async with writer.step({"thread_id": atomic.thread_id}, "follow_up") as ctx:
+            async with ctx.step("child") as child:
+                child.success("checked")
+        assert ctx.result.thread_id == atomic.thread_id
         await rejected(
             rpc(
                 writer,
@@ -224,7 +239,9 @@ async def main():
             )
         )
         await asyncio.sleep(0)
-        result = await thread.step("notified").idempotency_key(uuid4().hex).success()
+        async with thread.step("notified") as ctx:
+            ctx.idempotency_key(uuid4().hex)
+        result = ctx.result
         notification = await asyncio.wait_for(delivered.get(), 10)
         assert (
             notification.step_id == result.step_id
@@ -239,14 +256,16 @@ async def main():
         assert (await listener._wait_response(lambda msg: msg.get("action") == "unsubscribe"))[
             "status"
         ] == "success"
-        result = await thread.step("notified").idempotency_key(uuid4().hex).success(wait_for=True)
+        async with thread.step("notified", wait_for=True) as ctx:
+            ctx.idempotency_key(uuid4().hex)
+        result = ctx.result
         await asyncio.sleep(0.3)
         assert delivered.empty()
         listener.subscribe("step.success", delivered.put_nowait)
         assert (await listener._wait_response(lambda msg: msg.get("action") == "subscribe"))[
             "status"
         ] == "success"
-        result = await thread.step("global_notified").success()
+        result = await report(thread.step("global_notified"))
         notification = await asyncio.wait_for(delivered.get(), 10)
         assert notification.step_id == result.step_id
         notification.ack()
@@ -258,7 +277,9 @@ async def main():
         assert (await listener._wait_response(lambda msg: msg.get("action") == "subscribe"))[
             "status"
         ] == "success"
-        result = await thread.step("received").idempotency_key(uuid4().hex).success(wait_for=True)
+        async with thread.step("received", wait_for=True) as ctx:
+            ctx.idempotency_key(uuid4().hex)
+        result = ctx.result
         notification = await asyncio.wait_for(delivered.get(), 10)
         assert (
             notification.step_id == result.step_id
@@ -275,7 +296,7 @@ async def main():
         await legacy.add_refs({"legacy": "yes"})
         await legacy.link_thread(thread.thread_id, "parent")
         assert (await legacy.complete("done")).status == "completed"
-        await rejected(legacy.step("too_late").success())
+        await rejected(report(legacy.step("too_late")))
         cancelled = await writer.thread("python-cancel:" + suffix)
         assert (await cancelled.close("test")).status == "cancelled"
         await rejected(writer.thread("python-cancel:" + suffix))
@@ -319,7 +340,7 @@ async def main():
             + json.dumps(mode)
             + ",{on:"
             + json.dumps(mode)
-            + ",check(ctx){ctx.triggerJob("
+            + ",check(ctx){ctx.triggerStep("
             + json.dumps(job_name)
             + ",{mode:"
             + json.dumps(mode)
@@ -337,7 +358,7 @@ async def main():
             return next((run for run in data["jobRuns"] if run["id"] == run_id), None)
 
         for mode in modes:
-            await job_thread.step(mode).success(wait_for=True)
+            await report(job_thread.step(mode, wait_for=True))
             run = await worker._wait_response(
                 lambda msg, mode=mode: (
                     msg.get("action") == "job_run" and msg.get("input", {}).get("mode") == mode

@@ -192,8 +192,9 @@ async def test_grpc_public_sdk_typed_operations_and_proxy_prefix():
         try:
             thread = await conn.thread("order:123", {"refs": {"customer": "42"}, "tags": ["test"]})
             assert thread.thread_id == "thread-123"
-            result = await thread.step("paid").add_context({"amount": 42}).success()
-            assert result.step_id == "event-123"
+            async with thread.step("paid") as ctx:
+                ctx.add_context({"amount": 42})
+            assert ctx.result.step_id == "event-123"
             assert engine.find("RecordThreadEvent")[1]["context"]["amount"] == "42"
             assert conn._graphql_url == url + "/graphql"
             await thread.add_refs({"receipt": "r-1"})
