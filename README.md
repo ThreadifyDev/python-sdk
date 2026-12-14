@@ -140,7 +140,7 @@ async def connect_orders(engine_url, api_key):
     )
 ```
 
-At startup, await `connect_orders(engine_url, api_key)` and keep its connection open. Use `ctx.failed` for a permanent rejection. Inside the callback, `await ctx.step(name, fn)` saves an additional checkpoint. See the [matching rulebook](https://docs.threadify.dev/core-concepts/jobs/app-jobs#trigger-it-from-a-rule).
+At startup, await `connect_orders(engine_url, api_key)` and keep its connection open. Use `ctx.failed` for a permanent rejection. Inside the callback, `await ctx.step(name, fn)` saves an additional checkpoint. See the [matching rulebook](https://docs.threadify.dev/core-concepts/jobs/triggered-steps#trigger-it-from-a-rule).
 
 ## Native gRPC
 
