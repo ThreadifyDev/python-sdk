@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.8.0] - 2026-12-16
+
+### Changed (breaking)
+
+- Removed the legacy WebSocket transport and `websockets` dependency; native HTTP/2 gRPC (`/threadify.v1.ThreadifyService/*`) is now the sole SDK transport.
+
 ## [0.7.0]
 
 ### Added
