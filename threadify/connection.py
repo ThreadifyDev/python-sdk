@@ -2,14 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 import math
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager
 from typing import TYPE_CHECKING, Any
 
-from threadify.grpc_transport import GRPCTransport
 from threadify.jobs import AppJobRunner
 from threadify.step import StepContext, step_scope
 
@@ -115,7 +113,7 @@ def _thread_fields(
 class Connection:
     def __init__(
         self,
-        ws: Any,
+        transport: Any,
         api_key: str,
         service_name: str,
         graphql_url: str,
@@ -123,7 +121,7 @@ class Connection:
         max_in_flight: int = 10,
         logger: logging.Logger | None = None,
     ):
-        self._ws = ws
+        self._transport = transport
         self._api_key = api_key
         self._service_name = service_name
         self._graphql_url = graphql_url
@@ -167,10 +165,8 @@ class Connection:
 
     async def _read_loop(self) -> None:
         try:
-            async for raw in self._ws:
-                try:
-                    msg = raw if isinstance(raw, dict) else json.loads(raw)
-                except (json.JSONDecodeError, TypeError):
+            async for msg in self._transport:
+                if not isinstance(msg, dict):
                     continue
 
                 action = msg.get(FIELD_ACTION, "")
@@ -243,7 +239,7 @@ class Connection:
             self._end()
 
     async def _drain(self, timeout: float) -> None:
-        """Wait until nothing is in flight, the socket drops, or timeout passes.
+        """Wait until nothing is in flight, the transport drops, or timeout passes.
 
         After each idle point it yields once more, so a continuation that
         sends a follow-up message (a step after its thread() reply) is
@@ -301,10 +297,9 @@ class Connection:
         deadline = asyncio.get_running_loop().time() + timeout
 
         async def exchange():
-            if isinstance(self._ws, GRPCTransport):
-                await self._ws.send_message({**message, "requestId": request_id}, timeout=timeout)
-            else:
-                await self._send({**message, "requestId": request_id})
+            await self._transport.send_message(
+                {**message, "requestId": request_id}, timeout=timeout
+            )
             return await future
 
         self._begin()
@@ -322,17 +317,7 @@ class Connection:
                 )
             return response
         except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
-            # Native gRPC cancellation applies to every RPC, including ordinary
-            # commands; WebSocket waits retain the existing cancelWait message.
-            if isinstance(self._ws, GRPCTransport):
-                self._ws.cancel_request(request_id)
-            if self._connected and (message.get("await") or message.get("waitFor")):
-                try:
-                    await asyncio.wait_for(
-                        self._send({"action": "cancelWait", "targetRequestId": request_id}), 0.2
-                    )
-                except Exception:
-                    pass
+            self._transport.cancel_request(request_id)
             if isinstance(exc, asyncio.CancelledError):
                 raise
             raise ThreadifyError(
@@ -368,15 +353,10 @@ class Connection:
                     self._recv_queue.put_nowait(msg)
 
     async def _send(self, msg: dict[str, Any]) -> None:
-        """Send an operation using the selected transport."""
+        """Send an operation over the gRPC transport."""
         if not self._connected:
             raise ConnectionError("Threadify is not connected")
-        # Avoid a JSON round trip in the gRPC adapter. The WebSocket path keeps
-        # its public protocol and test-double contract unchanged.
-        if isinstance(self._ws, GRPCTransport):
-            await self._ws.send_message(msg)
-        else:
-            await self._ws.send(json.dumps(msg))
+        await self._transport.send_message(msg)
 
     async def thread(self, thread_key: str, options: ThreadOptions | None = None) -> ThreadInstance:
         """Atomically create or resume an application-owned key.
@@ -647,7 +627,7 @@ class Connection:
                 await self._job_runner.drain(timeout)
             await self._drain(timeout)
         if not self._connected:
-            await self._ws.close()
+            await self._transport.close()
             return
 
         msg = {FIELD_ACTION: ACTION_CLOSE_CONNECTION}
@@ -679,7 +659,7 @@ class Connection:
                 await self._heartbeat_task
             except asyncio.CancelledError:
                 pass
-            await self._ws.close()
+            await self._transport.close()
 
     def subscribe(
         self,

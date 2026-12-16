@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from datetime import timedelta
 from typing import Any
 
+import grpc
 import pytest
-import websockets
+from google.protobuf import json_format, message_factory
 
 from threadify import (
     JobLeaseLostError,
@@ -17,70 +17,130 @@ from threadify import (
     TriggeredStepContext,
     step,
 )
+from threadify._generated import sdk_pb2
 from threadify.grpc_transport import _request as grpc_encode_request
 from threadify.jobs import parse_duration_ms
+
+_METHOD_TO_ACTION = {
+    "Connect": "connect",
+    "CloseConnection": "closeConnection",
+    "Heartbeat": "heartbeat",
+    "RegisterJobs": "register_jobs",
+    "JobHeartbeat": "job_heartbeat",
+    "JobStepLoad": "job_step_load",
+    "JobStepSave": "job_step_save",
+    "JobComplete": "job_complete",
+    "JobFail": "job_fail",
+    "JobRelease": "job_release",
+}
+
+
+def _op_response(fields: dict[str, Any], *, session_id: str = "") -> sdk_pb2.OperationResponse:
+    res = sdk_pb2.OperationResponse(
+        status=fields.get("status", ""),
+        code=fields.get("code", ""),
+        message=fields.get("message", ""),
+        session_id=session_id,
+    )
+    json_format.ParseDict(fields, res.data)
+    return res
 
 
 class MockEngine:
     def __init__(self, handler):
         self._handler = handler
         self._server = None
-        self.client_ws = None
+        self._events: asyncio.Queue[sdk_pb2.OperationResponse | None] = asyncio.Queue()
         self.seen: list[dict[str, Any]] = []
         self.url: str = ""
 
     async def start(self) -> MockEngine:
-        async def _serve(ws):
-            self.client_ws = ws
-            async for raw in ws:
-                msg = json.loads(raw)
-                self.seen.append(msg)
-                action = msg.get("action")
-                if action == "connect":
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "action": "connect",
-                                "status": "success",
-                                "ownerId": "u-1",
-                                "companyId": "co-1",
-                            }
-                        )
-                    )
-                    continue
-                if action == "closeConnection":
-                    await ws.send(json.dumps({"action": "closeConnection", "status": "success"}))
-                    continue
-                if action == "job_step_load" and msg["seq"] == 0:
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "action": action,
-                                "status": "success",
-                                "requestId": msg["requestId"],
-                                "hit": False,
-                            }
-                        )
-                    )
-                    continue
-                if self._handler is not None:
-                    res = self._handler(ws, msg)
-                    if asyncio.iscoroutine(res):
-                        await res
+        async def _watch(request, context):
+            yield _op_response({"action": "ready", "status": "success"})
+            while True:
+                event = await self._events.get()
+                if event is None:
+                    return
+                yield event
 
-        self._server = await websockets.serve(_serve, "127.0.0.1", 0)
-        port = self._server.sockets[0].getsockname()[1]
+        async def _unary(name: str, request, context):
+            fields = json_format.MessageToDict(request, always_print_fields_with_no_presence=True)
+            action = _METHOD_TO_ACTION.get(name, name)
+            msg = {"action": action, **fields}
+            self.seen.append(msg)
+            if name == "Connect":
+                return _op_response(
+                    {
+                        "action": "connect",
+                        "status": "success",
+                        "ownerId": "u-1",
+                        "companyId": "co-1",
+                    },
+                    session_id="mock-session",
+                )
+            if name == "CloseConnection":
+                await self._events.put(None)
+                return _op_response({"action": "closeConnection", "status": "success"})
+            if name == "JobStepLoad" and msg.get("seq", 0) == 0:
+                return _op_response(
+                    {
+                        "action": action,
+                        "status": "success",
+                        "requestId": msg.get("requestId", ""),
+                        "hit": False,
+                    }
+                )
+            if self._handler is not None:
+                res = self._handler(msg)
+                if asyncio.iscoroutine(res):
+                    res = await res
+                if isinstance(res, dict):
+                    return _op_response(res)
+            return _op_response(
+                {
+                    "action": action,
+                    "status": "success",
+                    "requestId": msg.get("requestId", ""),
+                }
+            )
+
+        handlers = {}
+        service = sdk_pb2.DESCRIPTOR.services_by_name["ThreadifyService"]
+        for method in service.methods:
+            request_class = message_factory.GetMessageClass(method.input_type)
+            if method.name == "Watch":
+                handlers[method.name] = grpc.unary_stream_rpc_method_handler(
+                    _watch,
+                    request_deserializer=request_class.FromString,
+                    response_serializer=lambda value: value.SerializeToString(),
+                )
+            else:
+
+                async def invoke(request, context, name=method.name):
+                    return await _unary(name, request, context)
+
+                handlers[method.name] = grpc.unary_unary_rpc_method_handler(
+                    invoke,
+                    request_deserializer=request_class.FromString,
+                    response_serializer=lambda value: value.SerializeToString(),
+                )
+
+        self._server = grpc.aio.server()
+        self._server.add_generic_rpc_handlers(
+            (grpc.method_handlers_generic_handler("threadify.v1.ThreadifyService", handlers),)
+        )
+        port = self._server.add_insecure_port("127.0.0.1:0")
+        await self._server.start()
         self.url = f"http://127.0.0.1:{port}"
         return self
 
     async def push(self, msg: dict[str, Any]) -> None:
-        assert self.client_ws is not None
-        await self.client_ws.send(json.dumps(msg))
+        await self._events.put(_op_response(msg))
 
     async def close(self) -> None:
+        await self._events.put(None)
         if self._server is not None:
-            self._server.close()
-            await self._server.wait_closed()
+            await self._server.stop(None)
 
 
 async def _wait_until(predicate, *, timeout: float = 2.0, desc: str = "condition") -> None:
@@ -98,22 +158,18 @@ async def test_app_job_lifecycle_checkpoint_replay_and_output():
     completed_msg: dict[str, Any] | None = None
     save_msg: dict[str, Any] | None = None
 
-    async def handler(ws, msg):
+    def handler(msg):
         nonlocal completed_msg, save_msg
         action = msg.get("action")
         req_id = msg.get("requestId")
         if action == "register_jobs":
-            await ws.send(
-                json.dumps(
-                    {
-                        "action": "register_jobs",
-                        "status": "success",
-                        "requestId": req_id,
-                        "jobs": [j["name"] for j in msg.get("jobs", [])],
-                    }
-                )
-            )
-        elif action == "job_step_load":
+            return {
+                "action": "register_jobs",
+                "status": "success",
+                "requestId": req_id,
+                "jobs": [j["name"] for j in msg.get("jobs", [])],
+            }
+        if action == "job_step_load":
             hit = msg.get("seq") == 1
             resp = {
                 "action": "job_step_load",
@@ -124,32 +180,25 @@ async def test_app_job_lifecycle_checkpoint_replay_and_output():
             }
             if hit:
                 resp["result"] = {"id": "res-replayed", "ok": True}
-            await ws.send(json.dumps(resp))
-        elif action == "job_step_save":
+            return resp
+        if action == "job_step_save":
             if msg["seq"] != 0:
                 save_msg = msg
-            await ws.send(
-                json.dumps(
-                    {
-                        "action": "job_step_save",
-                        "status": "success",
-                        "requestId": req_id,
-                        "runId": msg["runId"],
-                    }
-                )
-            )
-        elif action == "job_complete":
+            return {
+                "action": "job_step_save",
+                "status": "success",
+                "requestId": req_id,
+                "runId": msg["runId"],
+            }
+        if action == "job_complete":
             completed_msg = msg
-            await ws.send(
-                json.dumps(
-                    {
-                        "action": "job_complete",
-                        "status": "success",
-                        "requestId": req_id,
-                        "runId": msg["runId"],
-                    }
-                )
-            )
+            return {
+                "action": "job_complete",
+                "status": "success",
+                "requestId": req_id,
+                "runId": msg["runId"],
+            }
+        return None
 
     engine = await MockEngine(handler).start()
     try:
@@ -275,45 +324,34 @@ async def test_non_retryable_error_and_graceful_close_release():
     release_msg: dict[str, Any] | None = None
     slow_started = asyncio.Event()
 
-    async def handler(ws, msg):
+    def handler(msg):
         nonlocal fail_msg, release_msg
         action = msg.get("action")
         req_id = msg.get("requestId")
         if action == "register_jobs":
-            await ws.send(
-                json.dumps(
-                    {
-                        "action": "register_jobs",
-                        "status": "success",
-                        "requestId": req_id,
-                        "jobs": ["out_of_stock", "slow_worker"],
-                    }
-                )
-            )
-        elif action == "job_fail":
+            return {
+                "action": "register_jobs",
+                "status": "success",
+                "requestId": req_id,
+                "jobs": ["out_of_stock", "slow_worker"],
+            }
+        if action == "job_fail":
             fail_msg = msg
-            await ws.send(
-                json.dumps(
-                    {
-                        "action": "job_fail",
-                        "status": "success",
-                        "requestId": req_id,
-                        "runId": msg["runId"],
-                    }
-                )
-            )
-        elif action == "job_release":
+            return {
+                "action": "job_fail",
+                "status": "success",
+                "requestId": req_id,
+                "runId": msg["runId"],
+            }
+        if action == "job_release":
             release_msg = msg
-            await ws.send(
-                json.dumps(
-                    {
-                        "action": "job_release",
-                        "status": "success",
-                        "requestId": req_id,
-                        "runId": msg["runId"],
-                    }
-                )
-            )
+            return {
+                "action": "job_release",
+                "status": "success",
+                "requestId": req_id,
+                "runId": msg["runId"],
+            }
+        return None
 
     engine = await MockEngine(handler).start()
     try:
@@ -379,38 +417,31 @@ async def test_heartbeat_lease_lost_suppresses_complete_and_fails_step():
     step_exc: BaseException | None = None
     done_event = asyncio.Event()
 
-    async def handler(ws, msg):
+    def handler(msg):
         nonlocal hb_count, complete_or_fail
         action = msg.get("action")
         req_id = msg.get("requestId")
         if action == "register_jobs":
-            await ws.send(
-                json.dumps(
-                    {
-                        "action": "register_jobs",
-                        "status": "success",
-                        "requestId": req_id,
-                        "jobs": ["hb_job"],
-                    }
-                )
-            )
-        elif action == "job_heartbeat":
+            return {
+                "action": "register_jobs",
+                "status": "success",
+                "requestId": req_id,
+                "jobs": ["hb_job"],
+            }
+        if action == "job_heartbeat":
             hb_count += 1
-            await ws.send(
-                json.dumps(
-                    {
-                        "action": "job_heartbeat",
-                        "status": "error",
-                        "code": "lease_lost",
-                        "requestId": req_id,
-                        "runId": msg["runId"],
-                        "message": "lease expired",
-                    }
-                )
-            )
-        elif action in ("job_complete", "job_fail"):
+            return {
+                "action": "job_heartbeat",
+                "status": "error",
+                "code": "lease_lost",
+                "requestId": req_id,
+                "runId": msg["runId"],
+                "message": "lease expired",
+            }
+        if action in ("job_complete", "job_fail"):
             complete_or_fail += 1
-            await ws.send(json.dumps({"action": action, "status": "success", "requestId": req_id}))
+            return {"action": action, "status": "success", "requestId": req_id}
+        return None
 
     engine = await MockEngine(handler).start()
     try:
@@ -467,19 +498,16 @@ async def test_validation_conflicts_concurrency_and_factory():
         await Threadify.connect("https://engine.test", "k", steps=[j1, j2])
 
     # Engine name conflict rejects connect()
-    async def conflict_handler(ws, msg):
+    def conflict_handler(msg):
         if msg.get("action") == "register_jobs":
-            await ws.send(
-                json.dumps(
-                    {
-                        "action": "register_jobs",
-                        "status": "error",
-                        "code": "job_name_conflict",
-                        "requestId": msg.get("requestId"),
-                        "message": 'job "dup_job" is already defined as a hosted job',
-                    }
-                )
-            )
+            return {
+                "action": "register_jobs",
+                "status": "error",
+                "code": "job_name_conflict",
+                "requestId": msg.get("requestId"),
+                "message": 'job "dup_job" is already defined as a hosted job',
+            }
+        return None
 
     conflict_engine = await MockEngine(conflict_handler).start()
     try:
@@ -493,29 +521,22 @@ async def test_validation_conflicts_concurrency_and_factory():
     started = asyncio.Event()
     unblock = asyncio.Event()
 
-    async def conc_handler(ws, msg):
+    def conc_handler(msg):
         action = msg.get("action")
         req_id = msg.get("requestId")
         if action == "register_jobs":
-            await ws.send(
-                json.dumps(
-                    {
-                        "action": "register_jobs",
-                        "status": "success",
-                        "requestId": req_id,
-                        "jobs": ["one_at_a_time"],
-                    }
-                )
-            )
-        elif action == "job_release":
+            return {
+                "action": "register_jobs",
+                "status": "success",
+                "requestId": req_id,
+                "jobs": ["one_at_a_time"],
+            }
+        if action == "job_release":
             released.append(msg["runId"])
-            await ws.send(
-                json.dumps({"action": "job_release", "status": "success", "requestId": req_id})
-            )
-        elif action == "job_complete":
-            await ws.send(
-                json.dumps({"action": "job_complete", "status": "success", "requestId": req_id})
-            )
+            return {"action": "job_release", "status": "success", "requestId": req_id}
+        if action == "job_complete":
+            return {"action": "job_complete", "status": "success", "requestId": req_id}
+        return None
 
     engine = await MockEngine(conc_handler).start()
     try:

@@ -2,7 +2,6 @@
 
 import asyncio
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock
 
 import grpc
 import pytest
@@ -28,6 +27,7 @@ class Engine:
         self.wait_cancelled = asyncio.Event()
         self.acknowledged = asyncio.Event()
         self.reject_watch = False
+        self.connect_error = None
         self.respond = None
 
     async def authenticate(self, context):
@@ -42,6 +42,9 @@ class Engine:
         fields = json_format.MessageToDict(request)
         self.calls.append((name, fields, context.time_remaining()))
         if name == "Connect":
+            if self.connect_error is not None:
+                code, details = self.connect_error
+                await context.abort(code, details)
             if fields.get("apiKey") != "test-api-key":
                 await context.abort(grpc.StatusCode.UNAUTHENTICATED, "invalid API key")
             result = response(action="connect", status="success")
@@ -188,7 +191,7 @@ async def engine_server(prefix=""):
 
 async def test_grpc_public_sdk_typed_operations_and_proxy_prefix():
     async with engine_server("/proxy/customer") as (url, engine):
-        conn = await Threadify.connect(url, "test-api-key", transport="grpc", service_name="orders")
+        conn = await Threadify.connect(url, "test-api-key", service_name="orders")
         try:
             thread = await conn.thread("order:123", {"refs": {"customer": "42"}, "tags": ["test"]})
             assert thread.thread_id == "thread-123"
@@ -207,7 +210,7 @@ async def test_grpc_public_sdk_typed_operations_and_proxy_prefix():
 
 async def test_grpc_cancelled_wait_cancels_rpc_without_closing_session():
     async with engine_server() as (url, engine):
-        conn = await Threadify.connect(url, "test-api-key", transport="grpc")
+        conn = await Threadify.connect(url, "test-api-key")
         try:
             thread = await conn.thread("order:123")
             pending = asyncio.create_task(thread.wait_for("blocked"))
@@ -225,7 +228,7 @@ async def test_grpc_cancelled_wait_cancels_rpc_without_closing_session():
 
 async def test_grpc_ordinary_rpc_uses_callers_timeout():
     async with engine_server() as (url, engine):
-        conn = await Threadify.connect(url, "test-api-key", transport="grpc")
+        conn = await Threadify.connect(url, "test-api-key")
         try:
             await conn._request({"action": "thread", "threadKey": "long-operation"}, timeout=30)
             assert 25 < engine.find("StartThread")[2] <= 31
@@ -235,7 +238,7 @@ async def test_grpc_ordinary_rpc_uses_callers_timeout():
 
 async def test_grpc_cancelled_ordinary_request_cancels_rpc():
     async with engine_server() as (url, engine):
-        conn = await Threadify.connect(url, "test-api-key", transport="grpc")
+        conn = await Threadify.connect(url, "test-api-key")
         try:
             pending = asyncio.create_task(conn.thread("blocked"))
             await asyncio.wait_for(engine.wait_started.wait(), 1)
@@ -250,12 +253,12 @@ async def test_grpc_cancelled_ordinary_request_cancels_rpc():
 
 async def test_grpc_watch_failure_closes_channel_without_reconnect():
     async with engine_server() as (url, engine):
-        conn = await Threadify.connect(url, "test-api-key", transport="grpc")
+        conn = await Threadify.connect(url, "test-api-key")
         try:
             await engine.events.put(None)
             await asyncio.wait_for(conn._closed_event.wait(), 1)
-            await conn._ws._channel_close
-            assert conn._ws._channel.get_state() == grpc.ChannelConnectivity.SHUTDOWN
+            await conn._transport._channel_close
+            assert conn._transport._channel.get_state() == grpc.ChannelConnectivity.SHUTDOWN
             assert sum(call[0] == "Connect" for call in engine.calls) == 1
         finally:
             await conn.close()
@@ -263,7 +266,7 @@ async def test_grpc_watch_failure_closes_channel_without_reconnect():
 
 async def test_grpc_notifications_have_separate_unary_acknowledgements():
     async with engine_server() as (url, engine):
-        conn = await Threadify.connect(url, "test-api-key", transport="grpc")
+        conn = await Threadify.connect(url, "test-api-key")
         try:
             received = asyncio.get_running_loop().create_future()
             conn.subscribe(
@@ -293,31 +296,28 @@ async def test_grpc_notifications_have_separate_unary_acknowledgements():
             await conn.close()
 
 
-async def test_grpc_rejected_credentials_do_not_fallback_or_replay(monkeypatch):
-    websocket = AsyncMock()
-    monkeypatch.setattr("threadify.client.websockets.connect", websocket)
+async def test_grpc_rejected_credentials_do_not_fallback_or_replay():
     async with engine_server() as (url, engine):
         with pytest.raises(grpc.aio.AioRpcError) as error:
-            await Threadify.connect(url, "wrong-key", transport="grpc")
+            await Threadify.connect(url, "wrong-key")
         assert error.value.code() == grpc.StatusCode.UNAUTHENTICATED
         assert len(engine.calls) == 1
         assert engine.calls[0][0] == "Connect"
-        websocket.assert_not_called()
 
 
 async def test_grpc_connect_waits_for_watch_authentication():
     async with engine_server() as (url, engine):
         engine.reject_watch = True
         with pytest.raises(grpc.aio.AioRpcError) as error:
-            await Threadify.connect(url, "test-api-key", transport="grpc")
+            await Threadify.connect(url, "test-api-key")
         assert error.value.code() == grpc.StatusCode.UNAVAILABLE
 
 
 async def test_grpc_unknown_session_fails_without_reauthentication():
     async with engine_server() as (url, engine):
-        conn = await Threadify.connect(url, "test-api-key", transport="grpc")
+        conn = await Threadify.connect(url, "test-api-key")
         try:
-            conn._ws._session_id = "wrong-instance-session"
+            conn._transport._session_id = "wrong-instance-session"
             with pytest.raises(ThreadifyError) as error:
                 await conn.thread("order:123")
             assert error.value.response["code"] == "grpc_unauthenticated"
@@ -328,9 +328,13 @@ async def test_grpc_unknown_session_fails_without_reauthentication():
 
 async def test_grpc_factory_and_options_validate_before_dial():
     async with engine_server() as (url, _):
-        factory = Threadify.create(url, "test-api-key", options=ConnectOptions(transport="grpc"))
+        factory = Threadify.create(url, "test-api-key", options=ConnectOptions())
         conn = await factory.connect()
-        assert isinstance(conn._ws, GRPCTransport)
+        assert isinstance(conn._transport, GRPCTransport)
         await conn.close()
-    with pytest.raises(ValueError, match="transport must"):
-        Threadify.create("http://localhost", "key", transport="typo")
+    with pytest.raises(TypeError):
+        await Threadify.connect("http://localhost", "key", transport="websocket")  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        Threadify.create("http://localhost", "key", transport="websocket")  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        ConnectOptions(transport="websocket")  # type: ignore[call-arg]

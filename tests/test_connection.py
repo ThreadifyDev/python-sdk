@@ -1,6 +1,5 @@
 import asyncio
-import json
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -14,23 +13,29 @@ from threadify.models import ERROR_INVITE_REQUIRED
 from threadify.waiting import ThreadifyError
 
 
-def _make_mock_ws():
-    """Create a mock WebSocket object."""
-    ws = AsyncMock()
-    ws.send = AsyncMock()
-    ws.close = AsyncMock()
+def _make_mock_transport():
+    """Create a mock gRPC transport object."""
+    transport = AsyncMock()
+    transport.send_message = AsyncMock()
+    transport.cancel_request = MagicMock()
+    transport.close = AsyncMock()
     # Mock async iteration (empty by default).
-    ws.__aiter__.return_value = []
-    return ws
+    transport.__aiter__.return_value = []
+    return transport
 
 
 def _make_connection():
-    """Create a Connection with mocked WebSocket (listener/heartbeat disabled)."""
-    ws = _make_mock_ws()
+    """Create a Connection with mocked transport (listener/heartbeat disabled)."""
+    transport = _make_mock_transport()
     conn = Connection.__new__(Connection)
     # Call __init__ to set all fields, then override tasks so they don't run.
     conn.__init__(
-        ws, "test-key", "test-service", "https://example.com/graphql", debug=False, max_in_flight=10
+        transport,
+        "test-key",
+        "test-service",
+        "https://example.com/graphql",
+        debug=False,
+        max_in_flight=10,
     )
     # Cancel the actual tasks before replacing their handles. Otherwise the
     # listener can close the connection while response-queue tests are running.
@@ -273,38 +278,42 @@ class TestLegacyStartCompatibility:
         assert sent_msg["tags"] == ["priority", "external"]
 
 
-class _LoopSocket:
-    """In-memory WebSocket driving Connection._read_loop() for correlated requests."""
+class _LoopTransport:
+    """In-memory transport driving Connection._read_loop() for correlated requests."""
 
     def __init__(self):
         self.incoming: asyncio.Queue[dict | None] = asyncio.Queue()
         self.sent: asyncio.Queue[dict] = asyncio.Queue()
+        self.cancelled: list[str] = []
 
     def __aiter__(self):
         return self
 
-    async def __anext__(self) -> str:
+    async def __anext__(self) -> dict:
         item = await self.incoming.get()
         if item is None:
             raise StopAsyncIteration
-        return json.dumps(item)
+        return item
 
-    async def send(self, raw: str) -> None:
-        await self.sent.put(json.loads(raw))
+    async def send_message(self, msg: dict, *, timeout: float | None = None) -> None:
+        await self.sent.put(msg)
+
+    def cancel_request(self, request_id: str) -> None:
+        self.cancelled.append(request_id)
 
     async def close(self) -> None:
         await self.incoming.put(None)
 
 
 async def _make_live_connection():
-    ws = _LoopSocket()
-    conn = Connection(ws, "test-key", "test-service", "https://example.com/graphql")
+    transport = _LoopTransport()
+    conn = Connection(transport, "test-key", "test-service", "https://example.com/graphql")
     conn._heartbeat_task.cancel()
-    return conn, ws
+    return conn, transport
 
 
-async def _close_live_connection(conn, ws):
-    await ws.close()
+async def _close_live_connection(conn, transport):
+    await transport.close()
     await conn._listener_task
     await asyncio.gather(conn._heartbeat_task, return_exceptions=True)
 
@@ -312,16 +321,16 @@ async def _close_live_connection(conn, ws):
 class TestJoin:
     @pytest.mark.asyncio
     async def test_join_with_token_keyword(self):
-        conn, ws = await _make_live_connection()
+        conn, transport = await _make_live_connection()
         try:
             task = asyncio.create_task(conn.join(token="short-token"))
-            sent_msg = await asyncio.wait_for(ws.sent.get(), 1.0)
+            sent_msg = await asyncio.wait_for(transport.sent.get(), 1.0)
             assert sent_msg["action"] == "joinThread"
             assert sent_msg["threadToken"] == "short-token"
             assert "threadId" not in sent_msg
             assert sent_msg["requestId"]
 
-            await ws.incoming.put(
+            await transport.incoming.put(
                 {
                     "action": "joinThread",
                     "requestId": sent_msg["requestId"],
@@ -334,18 +343,18 @@ class TestJoin:
             assert thread.thread_id == "thread-token-123"
             assert thread.role == "logistics"
         finally:
-            await _close_live_connection(conn, ws)
+            await _close_live_connection(conn, transport)
 
     @pytest.mark.asyncio
     async def test_join_with_thread_id_and_role_keywords_and_reuses_instance(self):
-        conn, ws = await _make_live_connection()
+        conn, transport = await _make_live_connection()
         try:
             task = asyncio.create_task(conn.join(thread_id="thread-direct-123", role="logistics"))
-            sent_msg = await asyncio.wait_for(ws.sent.get(), 1.0)
+            sent_msg = await asyncio.wait_for(transport.sent.get(), 1.0)
             assert sent_msg["threadId"] == "thread-direct-123"
             assert sent_msg["role"] == "logistics"
             assert "threadToken" not in sent_msg
-            await ws.incoming.put(
+            await transport.incoming.put(
                 {
                     "action": "joinThread",
                     "requestId": sent_msg["requestId"],
@@ -360,8 +369,8 @@ class TestJoin:
 
             # Joining the same thread ID again reuses the existing ThreadInstance.
             task2 = asyncio.create_task(conn.join(thread_id="thread-direct-123", role="observer"))
-            sent_msg2 = await asyncio.wait_for(ws.sent.get(), 1.0)
-            await ws.incoming.put(
+            sent_msg2 = await asyncio.wait_for(transport.sent.get(), 1.0)
+            await transport.incoming.put(
                 {
                     "action": "joinThread",
                     "requestId": sent_msg2["requestId"],
@@ -376,7 +385,7 @@ class TestJoin:
             assert reused.role == "observer"
             assert reused.access_level == "observer"
         finally:
-            await _close_live_connection(conn, ws)
+            await _close_live_connection(conn, transport)
 
     @pytest.mark.asyncio
     async def test_join_requires_input(self):
@@ -386,13 +395,13 @@ class TestJoin:
 
     @pytest.mark.asyncio
     async def test_join_legacy_signature_still_supported(self):
-        conn, ws = await _make_live_connection()
+        conn, transport = await _make_live_connection()
         try:
             task = asyncio.create_task(conn.join("legacy-thread-123", role="operator"))
-            sent_msg = await asyncio.wait_for(ws.sent.get(), 1.0)
+            sent_msg = await asyncio.wait_for(transport.sent.get(), 1.0)
             assert sent_msg["threadId"] == "legacy-thread-123"
             assert sent_msg["role"] == "operator"
-            await ws.incoming.put(
+            await transport.incoming.put(
                 {
                     "action": "joinThread",
                     "requestId": sent_msg["requestId"],
@@ -404,15 +413,15 @@ class TestJoin:
             thread = await task
             assert thread.thread_id == "legacy-thread-123"
         finally:
-            await _close_live_connection(conn, ws)
+            await _close_live_connection(conn, transport)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("action", ["joinThread", "error"])
     async def test_join_invite_required_raises_threadify_error(self, action):
-        conn, ws = await _make_live_connection()
+        conn, transport = await _make_live_connection()
         try:
             task = asyncio.create_task(conn.join(thread_id="other-team-thread", role="supplier"))
-            sent_msg = await asyncio.wait_for(ws.sent.get(), 1.0)
+            sent_msg = await asyncio.wait_for(transport.sent.get(), 1.0)
             payload = {
                 "action": action,
                 "requestId": sent_msg["requestId"],
@@ -420,7 +429,7 @@ class TestJoin:
                 "code": ERROR_INVITE_REQUIRED,
                 "message": "Joining another team's thread requires an invite token",
             }
-            await ws.incoming.put(payload)
+            await transport.incoming.put(payload)
 
             with pytest.raises(ThreadifyError) as exc_info:
                 await task
@@ -429,21 +438,21 @@ class TestJoin:
             assert exc_info.value.response == payload
             assert "invite token" in str(exc_info.value).lower()
         finally:
-            await _close_live_connection(conn, ws)
+            await _close_live_connection(conn, transport)
 
     @pytest.mark.asyncio
     async def test_join_invite_required_provides_clear_default_message(self):
-        conn, ws = await _make_live_connection()
+        conn, transport = await _make_live_connection()
         try:
             task = asyncio.create_task(conn.join(thread_id="other-team-thread"))
-            sent_msg = await asyncio.wait_for(ws.sent.get(), 1.0)
+            sent_msg = await asyncio.wait_for(transport.sent.get(), 1.0)
             payload = {
                 "action": "joinThread",
                 "requestId": sent_msg["requestId"],
                 "status": "error",
                 "code": ERROR_INVITE_REQUIRED,
             }
-            await ws.incoming.put(payload)
+            await transport.incoming.put(payload)
 
             with pytest.raises(ThreadifyError) as exc_info:
                 await task
@@ -451,21 +460,23 @@ class TestJoin:
             assert exc_info.value.code == ERROR_INVITE_REQUIRED
             assert "invite token" in str(exc_info.value).lower()
         finally:
-            await _close_live_connection(conn, ws)
+            await _close_live_connection(conn, transport)
 
     @pytest.mark.asyncio
     async def test_concurrent_joins_correlate_by_request_id_and_ignore_unrelated_errors(self):
-        conn, ws = await _make_live_connection()
+        conn, transport = await _make_live_connection()
         try:
             first = asyncio.create_task(conn.join(thread_id="thread-a", role="buyer"))
             second = asyncio.create_task(conn.join(thread_id="thread-b", role="seller"))
-            req1 = await asyncio.wait_for(ws.sent.get(), 1.0)
-            req2 = await asyncio.wait_for(ws.sent.get(), 1.0)
+            req1 = await asyncio.wait_for(transport.sent.get(), 1.0)
+            req2 = await asyncio.wait_for(transport.sent.get(), 1.0)
             assert req1["requestId"] != req2["requestId"]
 
             # Unrelated action="error" (uncorrelated and mismatched requestId) must not steal joins.
-            await ws.incoming.put({"action": "error", "status": "error", "message": "unrelated"})
-            await ws.incoming.put(
+            await transport.incoming.put(
+                {"action": "error", "status": "error", "message": "unrelated"}
+            )
+            await transport.incoming.put(
                 {
                     "action": "error",
                     "requestId": "other-req",
@@ -475,7 +486,7 @@ class TestJoin:
             )
 
             # Out-of-order responses: second arrives before first.
-            await ws.incoming.put(
+            await transport.incoming.put(
                 {
                     "action": "joinThread",
                     "requestId": req2["requestId"],
@@ -484,7 +495,7 @@ class TestJoin:
                     "role": "seller",
                 }
             )
-            await ws.incoming.put(
+            await transport.incoming.put(
                 {
                     "action": "joinThread",
                     "requestId": req1["requestId"],
@@ -501,7 +512,7 @@ class TestJoin:
             assert thread_b.role == "seller"
             assert not conn._requests
         finally:
-            await _close_live_connection(conn, ws)
+            await _close_live_connection(conn, transport)
 
 
 class TestNotificationHandling:
@@ -630,4 +641,4 @@ class TestConnectionClose:
         conn = _make_connection()
         await conn.close()
         assert conn.is_connected is False
-        conn._ws.close.assert_called_once()
+        conn._transport.close.assert_called_once()

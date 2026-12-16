@@ -61,7 +61,11 @@ class TestConnectOptions:
         opts.with_defaults()
         assert opts.max_in_flight == DEFAULT_MAX_IN_FLIGHT
         assert opts.connect_timeout == DEFAULT_CONNECT_TIMEOUT
-        assert not hasattr(opts, "ws_url") and not hasattr(opts, "engine_url")
+        assert (
+            not hasattr(opts, "ws_url")
+            and not hasattr(opts, "engine_url")
+            and not hasattr(opts, "transport")
+        )
 
     def test_preserves_custom(self):
         opts = ConnectOptions(

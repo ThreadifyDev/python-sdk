@@ -51,7 +51,7 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-The Engine URL is the first argument and is required: Threadify is self-hosted, so there is no default Engine. Use the URL from **Settings → Engine**. WebSocket and GraphQL paths are derived from it, including reverse-proxy prefixes.
+The Engine URL is the first argument and is required: Threadify is self-hosted, so there is no default Engine. Use the URL from **Settings → Engine**. Native gRPC and GraphQL paths are derived from it, including reverse-proxy prefixes.
 
 ## Record a step
 
@@ -144,21 +144,10 @@ At startup, await `connect_orders(engine_url, api_key)` and keep its connection 
 
 ## Native gRPC
 
-Select gRPC explicitly for a compatible Engine:
-
-```python
-conn = await Threadify.connect(
-    "https://threadify.example.com",
-    api_key,
-    transport="grpc",
-    service_name="orders-service",
-)
-```
-
-`Threadify.create(..., transport="grpc")` and `ConnectOptions(transport="grpc")`
-work too. The default remains `"websocket"` during migration. Thread, step,
-permission and wait methods work over both transports. Archived reads use GraphQL.
-Failed gRPC calls never trigger a WebSocket fallback or automatic replay.
+All live Engine communication (threads, steps, permissions, waits, notifications,
+and triggered steps) uses native HTTP/2 gRPC (`threadify.v1.ThreadifyService`).
+Archived reads (`DataRetriever`) use GraphQL over HTTP(S). Failed gRPC calls
+never fall back to another transport or automatically replay.
 
 The Engine ingress must support native HTTP/2 gRPC at
 `/threadify.v1.ThreadifyService/*` under the supplied URL prefix. HTTPS verifies
@@ -204,7 +193,6 @@ base, including any proxy prefix) and API key first, then these keyword argument
 - `debug`
 - `max_in_flight`
 - `connect_timeout`
-- `transport` (`"websocket"` or `"grpc"`)
 - `steps` and `step_concurrency` for trigger-only steps
 
 Example:

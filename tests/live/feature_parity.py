@@ -1,4 +1,4 @@
-"""Live WebSocket/gRPC feature matrix, launched by the Engine's isolated fixture.
+"""Live gRPC feature matrix, launched by the Engine's isolated fixture.
 
 Public SDK methods drive domain features. Private request/receive primitives
 exercise the worker protocol, for which Python has no public job runner yet.
@@ -18,13 +18,12 @@ from threadify.models import InviteOptions, WaitOptions
 async def main():
     base = os.environ["THREADIFY_ENGINE_URL"]
     key = os.environ["THREADIFY_TEST_API_KEY"]
-    transport = os.environ["THREADIFY_TEST_TRANSPORT"]
     suffix = uuid4().hex
     connections = []
     checks = []
 
     async def connect(token=key, name="python-parity"):
-        conn = await Threadify.connect(base, token, service_name=name, transport=transport)
+        conn = await Threadify.connect(base, token, service_name=name)
         connections.append(conn)
         return conn
 
@@ -84,7 +83,7 @@ async def main():
 
     def passed(name):
         checks.append(name)
-        print(f"PASS python/{transport}: {name}", flush=True)
+        print(f"PASS python/grpc: {name}", flush=True)
 
     try:
         writer = await connect()
@@ -399,8 +398,8 @@ async def main():
                 elif mode == "retry":
                     await rpc(worker, "job_fail", **lease, error="retry me")
                 else:
-                    # Drop the underlying socket/Watch without CloseConnection.
-                    await worker._ws.close()
+                    # Drop the underlying gRPC transport/Watch without CloseConnection.
+                    await worker._transport.close()
                     worker = await connect(name=worker_name)
                     await rpc(worker, "register_jobs", **specs)
                 replay = await worker._wait_response(
@@ -435,7 +434,7 @@ async def main():
             waiting_thread.wait_for_notification("never", WaitOptions(timeout=30))
         )
         await asyncio.sleep(0)
-        await listener._ws.close()
+        await listener._transport.close()
         try:
             await asyncio.wait_for(pending, 1)
         except ConnectionError:
@@ -446,7 +445,7 @@ async def main():
         await writer.close()
         assert time.monotonic() - started < 2
         passed("notification-wait disconnect cleanup and acknowledged close")
-        print(json.dumps({"language": "python", "transport": transport, "checks": checks}))
+        print(json.dumps({"language": "python", "transport": "grpc", "checks": checks}))
     finally:
         await asyncio.gather(*(conn.close() for conn in connections), return_exceptions=True)
 

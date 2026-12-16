@@ -1,20 +1,24 @@
 import asyncio
-import json
 from importlib import import_module
-from unittest.mock import AsyncMock
 
+import grpc
+import httpx
 import pytest
 
-from threadify import ThreadifyError, WaitOptions
+from threadify import Threadify, ThreadifyError, WaitOptions
 from threadify.connection import Connection
+from threadify.data_retriever import GraphQLClient
 from threadify.models import engine_endpoints, reference_query
 from threadify.thread import ThreadInstance
 
+from .test_grpc_transport import engine_server
 
-class Socket:
+
+class MockTransport:
     def __init__(self):
         self.incoming = asyncio.Queue()
         self.sent = asyncio.Queue()
+        self.cancelled = asyncio.Queue()
 
     def __aiter__(self):
         return self
@@ -23,10 +27,13 @@ class Socket:
         item = await self.incoming.get()
         if item is None:
             raise StopAsyncIteration
-        return json.dumps(item)
+        return item
 
-    async def send(self, value):
-        await self.sent.put(json.loads(value))
+    async def send_message(self, value, *, timeout=None):
+        await self.sent.put(value)
+
+    def cancel_request(self, request_id):
+        self.cancelled.put_nowait(request_id)
 
     async def close(self):
         await self.incoming.put(None)
@@ -45,14 +52,14 @@ class Socket:
 
 
 def connected():
-    ws = Socket()
-    conn = Connection(ws, "test-key", "support", "http://unused/graphql")
+    transport = MockTransport()
+    conn = Connection(transport, "test-key", "support", "http://unused/graphql")
     thread = ThreadInstance(conn, "thread-1")
-    return ws, conn, thread
+    return transport, conn, thread
 
 
-async def cleanup(ws, conn):
-    await ws.close()
+async def cleanup(transport, conn):
+    await transport.close()
     await conn._listener_task
     conn._heartbeat_task.cancel()
     await asyncio.gather(conn._heartbeat_task, return_exceptions=True)
@@ -62,13 +69,13 @@ async def cleanup(ws, conn):
     "base,expected",
     [
         (
-            "https://example.com/proxy/threads/customer/",
+            "https://example.com/proxy/engine/customer/",
             (
-                "wss://example.com/proxy/threads/customer/threads",
-                "https://example.com/proxy/threads/customer/graphql",
+                "https://example.com/proxy/engine/customer",
+                "https://example.com/proxy/engine/customer/graphql",
             ),
         ),
-        ("http://127.0.0.1:8083", ("ws://127.0.0.1:8083/threads", "http://127.0.0.1:8083/graphql")),
+        ("http://127.0.0.1:8083", ("http://127.0.0.1:8083", "http://127.0.0.1:8083/graphql")),
     ],
 )
 def test_engine_url_preserves_prefix(base, expected):
@@ -107,17 +114,17 @@ def test_ref_map_and_filters():
 
 @pytest.mark.asyncio
 async def test_permission_report_and_exact_validation_preserve_times(monkeypatch):
-    ws, conn, thread = connected()
+    transport, conn, thread = connected()
     try:
         waiting = asyncio.create_task(thread.can("charge"))
-        req = await ws.sent.get()
+        req = await transport.sent.get()
         assert req["await"] and req["timeoutMs"] == 10000
         # Neither a different request nor an uncorrelated legacy response can grant permission.
-        await ws.incoming.put({"action": "can", "status": "success", "decision": "allowed"})
-        await ws.reply({**req, "requestId": "wrong"}, decision="allowed")
+        await transport.incoming.put({"action": "can", "status": "success", "decision": "allowed"})
+        await transport.reply({**req, "requestId": "wrong"}, decision="allowed")
         await asyncio.sleep(0)
         assert not waiting.done()
-        await ws.reply(req, decision="allowed", invocationId=req["invocationId"])
+        await transport.reply(req, decision="allowed", invocationId=req["invocationId"])
         grant = await waiting
         times = iter(["2020-01-01T00:00:00Z", "2020-01-01T00:00:03Z"])
         monkeypatch.setattr(import_module("threadify.step"), "now_iso", lambda: next(times))
@@ -128,65 +135,67 @@ async def test_permission_report_and_exact_validation_preserve_times(monkeypatch
             return ctx.result
 
         report = asyncio.create_task(charge())
-        event = await ws.sent.get()
+        event = await transport.sent.get()
         assert event["invocationId"] == grant.invocation_id == event["idempotencyKey"]
         assert event["startedAt"] == "2020-01-01T00:00:00Z"
         assert event["finishedAt"] == "2020-01-01T00:00:03Z"
         assert event["waitFor"] is True
-        await ws.reply(
+        await transport.reply(
             event, stepId="event-1", validation={"decision": "passed", "stepId": "event-1"}
         )
         result = await report
         assert result.step_id == "event-1" and result.validation.decision == "passed"
         assert result.timestamp == event["finishedAt"]
     finally:
-        await cleanup(ws, conn)
+        await cleanup(transport, conn)
 
 
 @pytest.mark.asyncio
 async def test_concurrent_waits_can_finish_out_of_order():
-    ws, conn, thread = connected()
+    transport, conn, thread = connected()
     try:
         first = asyncio.create_task(thread.can("first"))
         second = asyncio.create_task(thread.can("second"))
-        req1, req2 = await ws.sent.get(), await ws.sent.get()
-        await ws.reply(req2, decision="allowed", invocationId=req2["invocationId"])
+        req1, req2 = await transport.sent.get(), await transport.sent.get()
+        await transport.reply(req2, decision="allowed", invocationId=req2["invocationId"])
         assert (await second).step_name == "second"
         assert not first.done()
-        await ws.reply(req1, decision="allowed", invocationId=req1["invocationId"])
+        await transport.reply(req1, decision="allowed", invocationId=req1["invocationId"])
         assert (await first).step_name == "first"
     finally:
-        await cleanup(ws, conn)
+        await cleanup(transport, conn)
 
 
 @pytest.mark.asyncio
 async def test_timeout_cancellation_and_disconnect_clear_waiters():
-    ws, conn, thread = connected()
+    transport, conn, thread = connected()
     try:
         pending = asyncio.create_task(thread.can("blocked", WaitOptions(timeout=0.02)))
-        req = await ws.sent.get()
+        req = await transport.sent.get()
         with pytest.raises(ThreadifyError) as error:
             await pending
         assert error.value.code == "THREADIFY_WAIT_TIMEOUT"
         assert error.value.invocation_id == req["invocationId"]
-        assert (await ws.sent.get())["targetRequestId"] == req["requestId"]
+        assert (await transport.cancelled.get()) == req["requestId"]
+        assert transport.sent.empty()
         assert not conn._requests
         pending = asyncio.create_task(thread.can("blocked"))
-        req = await ws.sent.get()
+        req = await transport.sent.get()
         pending.cancel()
         with pytest.raises(asyncio.CancelledError):
             await pending
-        assert (await ws.sent.get())["targetRequestId"] == req["requestId"]
+        assert (await transport.cancelled.get()) == req["requestId"]
+        assert transport.sent.empty()
         assert not conn._requests
         pending = asyncio.create_task(thread.can("blocked"))
-        await ws.sent.get()
+        await transport.sent.get()
         legacy = asyncio.create_task(conn._wait_response(lambda _: False))
-        await ws.close()
+        await transport.close()
         for task in (pending, legacy):
             with pytest.raises(ConnectionError):
                 await asyncio.wait_for(task, 0.2)
     finally:
-        await cleanup(ws, conn)
+        await cleanup(transport, conn)
 
 
 @pytest.mark.asyncio
@@ -201,26 +210,26 @@ async def test_timeout_cancellation_and_disconnect_clear_waiters():
     ],
 )
 async def test_validation_rejects_nonfinal_or_wrong_result(response, code):
-    ws, conn, thread = connected()
+    transport, conn, thread = connected()
     try:
         pending = asyncio.create_task(thread.wait_for("charge", step_id="event-1"))
-        req = await ws.sent.get()
-        await ws.reply(req, **response)
+        req = await transport.sent.get()
+        await transport.reply(req, **response)
         with pytest.raises(ThreadifyError) as error:
             await pending
         assert error.value.code == code
         assert error.value.step_id == "event-1"
     finally:
-        await cleanup(ws, conn)
+        await cleanup(transport, conn)
 
 
 @pytest.mark.asyncio
 async def test_wrong_invocation_and_duplicate_report_do_not_grant_success():
-    ws, conn, thread = connected()
+    transport, conn, thread = connected()
     try:
         pending = asyncio.create_task(thread.can("charge"))
-        req = await ws.sent.get()
-        await ws.reply(req, decision="allowed", invocationId="other")
+        req = await transport.sent.get()
+        await transport.reply(req, decision="allowed", invocationId="other")
         with pytest.raises(ThreadifyError, match="different invocation"):
             await pending
 
@@ -229,68 +238,68 @@ async def test_wrong_invocation_and_duplicate_report_do_not_grant_success():
                 pass
 
         pending = asyncio.create_task(charge())
-        req = await ws.sent.get()
-        await ws.reply(req, status="error", isDuplicate=True, message="duplicate")
+        req = await transport.sent.get()
+        await transport.reply(req, status="error", isDuplicate=True, message="duplicate")
         with pytest.raises(ThreadifyError) as error:
             await pending
         assert error.value.idempotency_key == req["idempotencyKey"]
     finally:
-        await cleanup(ws, conn)
+        await cleanup(transport, conn)
 
 
 @pytest.mark.asyncio
 async def test_grant_cancel_releases_permission():
-    ws, conn, thread = connected()
+    transport, conn, thread = connected()
     try:
         pending = asyncio.create_task(thread.can("charge"))
-        req = await ws.sent.get()
-        await ws.reply(req, decision="allowed", invocationId=req["invocationId"])
+        req = await transport.sent.get()
+        await transport.reply(req, decision="allowed", invocationId=req["invocationId"])
         grant = await pending
         pending = asyncio.create_task(grant.cancel())
-        req = await ws.sent.get()
+        req = await transport.sent.get()
         assert req["cancel"] is True
-        await ws.reply(req, decision="cancelled", invocationId=grant.invocation_id)
+        await transport.reply(req, decision="cancelled", invocationId=grant.invocation_id)
         assert (await pending).decision == "cancelled"
         assert "charge" not in thread._invocation_grants
     finally:
-        await cleanup(ws, conn)
+        await cleanup(transport, conn)
 
 
 @pytest.mark.asyncio
 async def test_can_sends_context_and_cancels_on_can_action():
-    ws, conn, thread = connected()
+    transport, conn, thread = connected()
     try:
         pending = asyncio.create_task(thread.can("issue_refund", context={"amount": 250}))
-        req = await ws.sent.get()
+        req = await transport.sent.get()
         assert req["action"] == "can" and req["context"] == {"amount": 250} and req["await"]
-        await ws.reply(req, decision="allowed", invocationId=req["invocationId"])
+        await transport.reply(req, decision="allowed", invocationId=req["invocationId"])
         grant = await pending
         pending = asyncio.create_task(grant.cancel())
-        cancel = await ws.sent.get()
+        cancel = await transport.sent.get()
         assert cancel["action"] == "can" and cancel["cancel"] is True
         assert "context" not in cancel
-        await ws.reply(cancel, decision="cancelled", invocationId=grant.invocation_id)
+        await transport.reply(cancel, decision="cancelled", invocationId=grant.invocation_id)
         await pending
         with pytest.raises(TypeError):
             await thread.can("issue_refund", context=[1])
     finally:
-        await cleanup(ws, conn)
+        await cleanup(transport, conn)
 
 
 @pytest.mark.asyncio
 async def test_wait_for_looks_back_at_latest_report():
-    ws, conn, thread = connected()
+    transport, conn, thread = connected()
     try:
         pending = asyncio.create_task(thread.wait_for("funds_settled"))
-        req = await ws.sent.get()
+        req = await transport.sent.get()
         assert req["action"] == "waitFor" and req["stepName"] == "funds_settled"
         assert "stepId" not in req and "invocationId" not in req and req["await"]
-        await ws.reply(req, decision="passed", stepId="event-9", stepName="funds_settled")
+        await transport.reply(req, decision="passed", stepId="event-9", stepName="funds_settled")
         result = await pending
         assert result.step_id == "event-9" and result.decision == "passed"
         assert not thread._invocation_grants
     finally:
-        await cleanup(ws, conn)
+        await cleanup(transport, conn)
 
 
 @pytest.mark.asyncio
@@ -303,17 +312,17 @@ async def test_wait_for_looks_back_at_latest_report():
     ],
 )
 async def test_wait_for_rejects_incorrect_latest_step(decision, code):
-    ws, conn, thread = connected()
+    transport, conn, thread = connected()
     try:
         pending = asyncio.create_task(thread.wait_for("funds_settled"))
-        req = await ws.sent.get()
-        await ws.reply(req, decision=decision, stepId="event-3")
+        req = await transport.sent.get()
+        await transport.reply(req, decision=decision, stepId="event-3")
         with pytest.raises(ThreadifyError) as error:
             await pending
         assert error.value.code == code
         assert error.value.step_id == "event-3" and error.value.step_name == "funds_settled"
     finally:
-        await cleanup(ws, conn)
+        await cleanup(transport, conn)
 
 
 @pytest.mark.asyncio
@@ -325,20 +334,7 @@ async def test_wait_for_rejects_incorrect_latest_step(decision, code):
         (401, "THREADIFY_HTTP_ERROR"),
     ],
 )
-async def test_http_policy_errors_keep_status_and_code(monkeypatch, status, code):
-    from types import SimpleNamespace
-
-    import httpx
-
-    from threadify import Threadify
-    from threadify.data_retriever import GraphQLClient
-
-    rejection = RuntimeError("upgrade denied")
-    rejection.response = SimpleNamespace(status_code=status)
-    monkeypatch.setattr("threadify.client.websockets.connect", AsyncMock(side_effect=rejection))
-    with pytest.raises(ThreadifyError) as error:
-        await Threadify.connect("https://example.com", "fixture-key")
-    assert (error.value.status, error.value.code) == (status, code)
+async def test_http_policy_errors_keep_status_and_code(status, code):
     client = GraphQLClient("https://example.com/graphql", "fixture-key")
     await client._client.aclose()
     client._client = httpx.AsyncClient(
@@ -350,3 +346,36 @@ async def test_http_policy_errors_keep_status_and_code(monkeypatch, status, code
         assert (error.value.status, error.value.code) == (status, code)
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "grpc_code,expected_code",
+    [
+        (grpc.StatusCode.RESOURCE_EXHAUSTED, "grpc_resource_exhausted"),
+        (grpc.StatusCode.UNAVAILABLE, "grpc_unavailable"),
+        (grpc.StatusCode.UNAUTHENTICATED, "grpc_unauthenticated"),
+    ],
+)
+async def test_grpc_policy_errors_preserve_status_code(grpc_code, expected_code):
+    async with engine_server() as (url, engine):
+        engine.connect_error = (grpc_code, "policy denied")
+        with pytest.raises(grpc.aio.AioRpcError) as connect_err:
+            await Threadify.connect(url, "test-api-key")
+        assert connect_err.value.code() == grpc_code
+        assert connect_err.value.details() == "policy denied"
+
+        engine.connect_error = None
+        conn = await Threadify.connect(url, "test-api-key")
+        try:
+
+            async def reject(name, fields, context):
+                await context.abort(grpc_code, "policy denied")
+
+            engine.respond = reject
+            with pytest.raises(ThreadifyError) as rpc_err:
+                await conn.thread("order:policy")
+            assert rpc_err.value.response["code"] == expected_code
+            assert "policy denied" in str(rpc_err.value)
+        finally:
+            await conn.close()

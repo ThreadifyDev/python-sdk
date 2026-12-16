@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -87,8 +86,8 @@ class GRPCTransport:
     """One native channel and one Engine session, with bounded delivery buffering."""
 
     def __init__(self, engine_url: str, *, connect_timeout: float = 10.0):
-        engine_endpoints(engine_url)
-        endpoint = urlsplit(engine_url.strip())
+        base_url, _ = engine_endpoints(engine_url)
+        endpoint = urlsplit(base_url)
         host = endpoint.hostname
         if ":" in host:
             host = f"[{host}]"
@@ -124,16 +123,9 @@ class GRPCTransport:
     def _metadata(self):
         return (("x-threadify-session", self._session_id),) if self._session_id else ()
 
-    async def send(self, raw: str) -> None:
-        """Compatibility with the internal WebSocket-shaped connection API."""
-        await self.send_message(json.loads(raw))
-
     async def send_message(self, message: dict[str, Any], *, timeout: float | None = None) -> None:
         if self._closed:
             raise ConnectionError("gRPC connection is closed") from self._error
-        if message.get("action") == "cancelWait":
-            self.cancel_request(message.get("targetRequestId", ""))
-            return
         method, request = _request(message)
         if method == "CloseConnection":
             self._closing = True

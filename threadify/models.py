@@ -141,7 +141,6 @@ class ConnectOptions:
     max_in_flight: int = DEFAULT_MAX_IN_FLIGHT
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT
     logger: logging.Logger | None = None
-    transport: str = "websocket"
     steps: list[Any] = field(default_factory=list)
     step_concurrency: int = DEFAULT_STEP_CONCURRENCY
 
@@ -155,8 +154,6 @@ class ConnectOptions:
         return self
 
     def validate(self) -> None:
-        if self.transport not in ("websocket", "grpc"):
-            raise ValueError("transport must be websocket or grpc")
         if not (MIN_MAX_IN_FLIGHT <= self.max_in_flight <= MAX_MAX_IN_FLIGHT):
             raise ValueError(
                 f"max_in_flight must be between {MIN_MAX_IN_FLIGHT} and {MAX_MAX_IN_FLIGHT}"
@@ -326,7 +323,7 @@ def now_iso() -> str:
 
 
 def engine_endpoints(base: str) -> tuple[str, str]:
-    """Return the WebSocket and GraphQL URLs for an Engine base URL."""
+    """Return the normalized Engine base URL (for gRPC) and GraphQL URL."""
     from urllib.parse import urlsplit, urlunsplit
 
     if not isinstance(base, str) or not base.strip():
@@ -348,9 +345,7 @@ def engine_endpoints(base: str) -> tuple[str, str]:
     _ = parsed.port  # Validate malformed ports before connecting.
     path = parsed.path.rstrip("/")
     return (
-        urlunsplit(
-            ("wss" if parsed.scheme == "https" else "ws", parsed.netloc, path + "/threads", "", "")
-        ),
+        urlunsplit((parsed.scheme, parsed.netloc, path, "", "")),
         urlunsplit((parsed.scheme, parsed.netloc, path + "/graphql", "", "")),
     )
 

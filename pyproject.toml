@@ -9,7 +9,7 @@ description = "Python SDK for Threadify — Service-delivery intelligence. Track
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
-keywords = ["threadify", "workflow", "orchestration", "websocket", "graphql"]
+keywords = ["threadify", "workflow", "orchestration", "grpc", "graphql"]
 authors = [
     {name = "Threadify Team", email = "team@threadify.dev"}
 ]
@@ -26,7 +26,6 @@ classifiers = [
 ]
 
 dependencies = [
-    "websockets>=12.0",
     "httpx>=0.27.0",
     "grpcio>=1.86.0,<2",
     "protobuf>=7.37.0,<8",

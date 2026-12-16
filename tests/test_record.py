@@ -1,7 +1,6 @@
-"""Connection.step() and draining close() through the real WebSocket dispatcher."""
+"""Connection.step() and draining close() through the real request-ID dispatcher."""
 
 import asyncio
-import json
 import time
 import unittest
 
@@ -11,11 +10,12 @@ from threadify.thread import ThreadInstance
 
 
 class Engine:
-    """Fake socket that answers like the Engine, on a later loop turn."""
+    """Fake transport that answers like the Engine, on a later loop turn."""
 
     def __init__(self, respond=None):
         self.incoming = asyncio.Queue()
         self.sent = []
+        self.cancelled = []
         self.respond = respond or (lambda request: {})
 
     def __aiter__(self):
@@ -25,10 +25,9 @@ class Engine:
         item = await self.incoming.get()
         if item is None:
             raise StopAsyncIteration
-        return json.dumps(item)
+        return item
 
-    async def send(self, value):
-        request = json.loads(value)
+    async def send_message(self, request, *, timeout=None):
         self.sent.append(request)
         body = self.respond(request)
         if body is None:
@@ -37,6 +36,9 @@ class Engine:
         if "requestId" in request:
             reply["requestId"] = request["requestId"]
         asyncio.get_running_loop().call_soon(self.incoming.put_nowait, reply)
+
+    def cancel_request(self, request_id):
+        self.cancelled.append(request_id)
 
     async def close(self):
         await self.incoming.put(None)
@@ -47,12 +49,12 @@ class Engine:
 
 class RecordTests(unittest.IsolatedAsyncioTestCase):
     def connect(self, respond=None):
-        self.ws = Engine(respond)
-        self.conn = Connection(self.ws, "key", "minion-focus", "http://unused/graphql")
+        self.transport = Engine(respond)
+        self.conn = Connection(self.transport, "key", "minion-focus", "http://unused/graphql")
         return self.conn
 
     async def asyncTearDown(self):
-        await self.ws.close()
+        await self.transport.close()
         await asyncio.gather(self.conn._listener_task, return_exceptions=True)
         self.conn._heartbeat_task.cancel()
         await asyncio.gather(self.conn._heartbeat_task, return_exceptions=True)
@@ -74,10 +76,10 @@ class RecordTests(unittest.IsolatedAsyncioTestCase):
         ) as ctx:
             ctx.add_context({"durationMs": 12, "ok": True})
             ctx.success("done")
-            self.assertEqual(self.ws.sent, [])
+            self.assertEqual(self.transport.sent, [])
         result = ctx.result
-        self.assertEqual(len(self.ws.sent), 1, "no separate thread() round trip")
-        q = self.ws.sent[0]
+        self.assertEqual(len(self.transport.sent), 1, "no separate thread() round trip")
+        q = self.transport.sent[0]
         self.assertEqual(q["action"], "recordThreadEvent")
         self.assertEqual(q["threadKey"], "minion-focus:start")
         self.assertNotIn("threadId", q)
@@ -109,12 +111,12 @@ class RecordTests(unittest.IsolatedAsyncioTestCase):
             ctx.failed()
         async with ThreadInstance(conn, "t").step("charge") as ctx:
             ctx.add_context({"orderId": "A1"})
-        self.assertEqual(self.ws.sent[0]["idempotencyKey"], ctx.result.idempotency_key)
-        self.assertEqual(self.ws.sent[0]["status"], "failed")
-        self.assertNotIn("thread", self.ws.sent[0])
+        self.assertEqual(self.transport.sent[0]["idempotencyKey"], ctx.result.idempotency_key)
+        self.assertEqual(self.transport.sent[0]["status"], "failed")
+        self.assertNotIn("thread", self.transport.sent[0])
         async with conn.step("k", "charge") as ctx:
             ctx.idempotency_key("run-7")
-        self.assertEqual(self.ws.sent[2]["idempotencyKey"], "run-7")
+        self.assertEqual(self.transport.sent[2]["idempotencyKey"], "run-7")
 
     async def test_record_reports_duplicates_without_raising(self):
         conn = self.connect(
@@ -148,8 +150,8 @@ class RecordTests(unittest.IsolatedAsyncioTestCase):
         async with conn.step("k", "charge", wait_for=True, timeout=2) as ctx:
             pass
         result = ctx.result
-        self.assertTrue(self.ws.sent[0]["waitFor"])
-        self.assertEqual(self.ws.sent[0]["timeoutMs"], 2000)
+        self.assertTrue(self.transport.sent[0]["waitFor"])
+        self.assertEqual(self.transport.sent[0]["timeoutMs"], 2000)
         self.assertEqual(result.validation.decision, "passed")
 
     async def test_record_errors_carry_the_key_and_old_engines_get_a_clear_message(self):
@@ -171,7 +173,7 @@ class RecordTests(unittest.IsolatedAsyncioTestCase):
             async with conn.step("old", "x"):
                 pass
         self.assertEqual(caught.exception.code, "THREADIFY_UNSUPPORTED_ENGINE")
-        self.assertEqual(self.ws.actions(), ["recordThreadEvent", "recordThreadEvent"])
+        self.assertEqual(self.transport.actions(), ["recordThreadEvent", "recordThreadEvent"])
 
     async def test_invalid_record_input_never_reaches_the_engine(self):
         conn = self.connect()
@@ -212,7 +214,7 @@ class RecordTests(unittest.IsolatedAsyncioTestCase):
             async with conn.step("k", "s"):
                 self.fail("entered disconnected scope")
         conn._connected = True
-        self.assertEqual(self.ws.sent, [])
+        self.assertEqual(self.transport.sent, [])
 
     async def test_explicit_id_never_creates_joins_or_resolves_a_key(self):
         conn = self.connect()
@@ -221,11 +223,11 @@ class RecordTests(unittest.IsolatedAsyncioTestCase):
                 self.fail("entered invalid scope")
         async with conn.step({"thread_id": "id1"}, "charge", service_name="payment") as ctx:
             ctx.success("paid")
-            self.assertFalse(self.ws.sent)
-        self.assertEqual(self.ws.actions(), ["recordThreadEvent"])
-        self.assertNotIn("threadKey", self.ws.sent[0])
-        self.assertEqual(self.ws.sent[0]["threadId"], "id1")
-        self.assertEqual(self.ws.sent[0]["serviceName"], "payment")
+            self.assertFalse(self.transport.sent)
+        self.assertEqual(self.transport.actions(), ["recordThreadEvent"])
+        self.assertNotIn("threadKey", self.transport.sent[0])
+        self.assertEqual(self.transport.sent[0]["threadId"], "id1")
+        self.assertEqual(self.transport.sent[0]["serviceName"], "payment")
         self.assertEqual(ctx.result.thread_id, "id1")
 
     async def test_close_lets_in_flight_thread_and_its_step_finish_first(self):
@@ -247,7 +249,9 @@ class RecordTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)  # report() has sent thread() and awaits its reply
         await conn.close()
         result = await reported
-        self.assertEqual(self.ws.actions(), ["thread", "recordThreadEvent", "closeConnection"])
+        self.assertEqual(
+            self.transport.actions(), ["thread", "recordThreadEvent", "closeConnection"]
+        )
         self.assertEqual(result.thread_id, "t1")
 
     async def test_close_waits_no_longer_than_its_timeout(self):
@@ -259,7 +263,7 @@ class RecordTests(unittest.IsolatedAsyncioTestCase):
         elapsed = time.monotonic() - started
         self.assertGreaterEqual(elapsed, 0.09)
         self.assertLess(elapsed, 1.0)
-        self.assertEqual(self.ws.actions()[-1], "closeConnection")
+        self.assertEqual(self.transport.actions()[-1], "closeConnection")
         with self.assertRaises(ConnectionError):
             await hung
 
@@ -269,4 +273,4 @@ class RecordTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 await conn.close(timeout=timeout)
         self.assertTrue(conn.is_connected)
-        self.assertEqual(self.ws.sent, [])
+        self.assertEqual(self.transport.sent, [])

@@ -1,15 +1,13 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from collections.abc import Sequence
 from dataclasses import fields
 from typing import Any
 
-import websockets
-
 from threadify.connection import Connection
+from threadify.grpc_transport import GRPCTransport
 from threadify.models import (
     ACTION_CONNECT,
     FIELD_ACTION,
@@ -40,7 +38,6 @@ def _build_connect_options(
     max_in_flight: int | None,
     connect_timeout: float | None,
     logger: logging.Logger | None = None,
-    transport: str | None = None,
     steps: Sequence[Any] | None = None,
     step_concurrency: int | None = None,
 ) -> ConnectOptions:
@@ -56,8 +53,6 @@ def _build_connect_options(
         cfg.connect_timeout = connect_timeout
     if logger is not None:
         cfg.logger = logger
-    if transport is not None:
-        cfg.transport = transport
     if steps is not None:
         if isinstance(steps, (str, bytes)) or not isinstance(steps, Sequence):
             raise TypeError("steps must be a sequence of step(...) definitions")
@@ -88,16 +83,15 @@ class Threadify:
         connect_timeout: float | None = None,
         logger: logging.Logger | None = None,
         options: ConnectOptions | None = None,
-        transport: str | None = None,
         steps: Sequence[Any] | None = None,
         step_concurrency: int | None = None,
     ) -> Connection:
-        """Connect to your Threadify Engine.
+        """Connect to your Threadify Engine over native gRPC.
 
         ``engine_url`` is your Engine's base URL, e.g. ``https://threadify.example.com``;
-        the SDK derives its WebSocket and GraphQL paths, including any proxy prefix.
+        the SDK derives its gRPC service and GraphQL paths, including any proxy prefix.
         """
-        ws_url, graphql_url = engine_endpoints(engine_url)
+        base_url, graphql_url = engine_endpoints(engine_url)
         require_non_empty("api_key", api_key)
 
         cfg = _build_connect_options(
@@ -107,29 +101,11 @@ class Threadify:
             max_in_flight=max_in_flight,
             connect_timeout=connect_timeout,
             logger=logger,
-            transport=transport,
             steps=steps,
             step_concurrency=step_concurrency,
         )
 
-        try:
-            if cfg.transport == "grpc":
-                from threadify.grpc_transport import GRPCTransport
-
-                ws = GRPCTransport(engine_url, connect_timeout=cfg.connect_timeout)
-            else:
-                ws = await asyncio.wait_for(
-                    websockets.connect(ws_url),
-                    timeout=cfg.connect_timeout,
-                )
-        except Exception as exc:
-            from threadify.waiting import http_error
-
-            response = getattr(exc, "response", None)
-            status = getattr(response, "status_code", None) or getattr(exc, "status_code", None)
-            if isinstance(status, int):
-                raise http_error(status, f"Threadify connection rejected: HTTP {status}") from exc
-            raise
+        transport = GRPCTransport(base_url, connect_timeout=cfg.connect_timeout)
 
         connect_msg = {
             FIELD_ACTION: ACTION_CONNECT,
@@ -138,20 +114,16 @@ class Threadify:
             FIELD_MAX_IN_FLIGHT: cfg.max_in_flight,
         }
         try:
-            if cfg.transport == "grpc":
-                await asyncio.wait_for(ws.send_message(connect_msg), timeout=cfg.connect_timeout)
-            else:
-                await ws.send(json.dumps(connect_msg))
-            raw = await asyncio.wait_for(ws.recv(), timeout=cfg.connect_timeout)
-            resp = raw if isinstance(raw, dict) else json.loads(raw)
+            await asyncio.wait_for(transport.send_message(connect_msg), timeout=cfg.connect_timeout)
+            resp = await asyncio.wait_for(transport.recv(), timeout=cfg.connect_timeout)
             if resp.get(FIELD_ACTION) != ACTION_CONNECT or resp.get(FIELD_STATUS) != STATUS_SUCCESS:
                 raise ConnectionError(resp.get(FIELD_MESSAGE, "connection failed"))
         except BaseException:
-            await ws.close()
+            await transport.close()
             raise
 
         conn = Connection(
-            ws=ws,
+            transport=transport,
             api_key=api_key,
             service_name=cfg.service_name,
             graphql_url=graphql_url,
@@ -180,7 +152,6 @@ class Threadify:
         connect_timeout: float | None = None,
         logger: logging.Logger | None = None,
         options: ConnectOptions | None = None,
-        transport: str | None = None,
         steps: Sequence[Any] | None = None,
         step_concurrency: int | None = None,
     ) -> ThreadifyFactory:
@@ -192,7 +163,6 @@ class Threadify:
             max_in_flight=max_in_flight,
             connect_timeout=connect_timeout,
             logger=logger,
-            transport=transport,
             steps=steps,
             step_concurrency=step_concurrency,
         )

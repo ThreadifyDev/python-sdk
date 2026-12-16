@@ -1,4 +1,4 @@
-"""Public WebSocket-era features exercised through the native gRPC transport."""
+"""Public SDK features exercised end-to-end through the native gRPC transport."""
 
 import asyncio
 
@@ -13,9 +13,7 @@ from .test_grpc_transport import engine_server, response
 
 async def test_grpc_legacy_lifecycle_invites_joins_and_links():
     async with engine_server() as (url, engine):
-        conn = await Threadify.connect(
-            url, "test-api-key", transport="grpc", service_name="orders-service"
-        )
+        conn = await Threadify.connect(url, "test-api-key", service_name="orders-service")
         try:
             thread = await conn.start(
                 "Order", "flow", refs={"order": "123"}, tags=["legacy"], role="seller"
@@ -66,9 +64,7 @@ async def test_grpc_legacy_lifecycle_invites_joins_and_links():
 
 async def test_grpc_full_record_step_substeps_and_metadata():
     async with engine_server() as (url, engine):
-        conn = await Threadify.connect(
-            url, "test-api-key", transport="grpc", service_name="orders-service"
-        )
+        conn = await Threadify.connect(url, "test-api-key", service_name="orders-service")
         try:
             thread = await conn.thread(
                 "order:payload",
@@ -137,7 +133,7 @@ async def test_grpc_full_record_step_substeps_and_metadata():
 
 async def test_grpc_permission_reservation_cancel_and_report():
     async with engine_server() as (url, engine):
-        conn = await Threadify.connect(url, "test-api-key", transport="grpc")
+        conn = await Threadify.connect(url, "test-api-key")
         try:
             thread = await conn.thread("order:permissions")
             data = {"amount": 42, "allowed": True, "tags": ["a", None]}
@@ -173,7 +169,7 @@ async def test_grpc_permission_reservation_cancel_and_report():
 )
 async def test_grpc_wait_outcomes_and_exact_event_identity(decision, code):
     async with engine_server() as (url, engine):
-        conn = await Threadify.connect(url, "test-api-key", transport="grpc")
+        conn = await Threadify.connect(url, "test-api-key")
         try:
             thread = await conn.thread("order:waits")
 
@@ -202,7 +198,7 @@ async def test_grpc_wait_outcomes_and_exact_event_identity(decision, code):
 
 async def test_grpc_duplicate_reports_domain_denial_and_transport_error():
     async with engine_server() as (url, engine):
-        conn = await Threadify.connect(url, "test-api-key", transport="grpc")
+        conn = await Threadify.connect(url, "test-api-key")
         try:
             thread = await conn.thread("order:errors")
 
@@ -248,7 +244,7 @@ async def test_grpc_duplicate_reports_domain_denial_and_transport_error():
 
 async def test_grpc_notification_wait_fails_on_stream_disconnect():
     async with engine_server() as (url, engine):
-        conn = await Threadify.connect(url, "test-api-key", transport="grpc")
+        conn = await Threadify.connect(url, "test-api-key")
         pending = None
         try:
             thread = await conn.thread("order:notification-wait")

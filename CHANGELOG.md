@@ -4,15 +4,17 @@
 
 ### Added
 
-- Opt-in native gRPC via `transport="grpc"` on connections, factories and
-  `ConnectOptions`. Commands use typed protobuf RPCs, notifications use a
-  server stream, and ACKs are unary. Request cancellation reaches the server;
-  URL prefixes and GraphQL reads are preserved. Multi-instance ingress must
-  preserve session affinity. There is no automatic downgrade or operation replay.
 - `StepContext`, `SubStepContext`, `StepThreadOptions`, and `is_duplicate_error`.
 
 ### Changed (breaking)
 
+- Native HTTP/2 gRPC (`/threadify.v1.ThreadifyService/*`) is now the sole SDK
+  transport, replacing the legacy WebSocket transport and dropping the
+  `websockets` dependency. Commands use typed protobuf RPCs, notifications and
+  triggered steps use the `Watch` server stream, and ACKs are unary. Request
+  cancellation reaches the server; URL prefixes and GraphQL reads are preserved.
+  Multi-instance ingress must preserve session affinity (`x-threadify-session`).
+  There is no automatic fallback or operation replay.
 - Register trigger-only steps with `@step(name, trigger_only=True)` and `steps`. Queue a run from a rulebook with `ctx.triggerStep(name, input)`.
 
 - Use `async with thread.step(name) as ctx` or `async with conn.step(key, name) as ctx`.

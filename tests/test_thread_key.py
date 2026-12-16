@@ -1,17 +1,17 @@
-"""Exercise keyed acquisition through the real request-ID WebSocket dispatcher."""
+"""Exercise keyed acquisition through the real request-ID dispatcher."""
 
 import asyncio
-import json
 import unittest
 
 from threadify import ThreadifyError
 from threadify.connection import Connection
 
 
-class Socket:
+class MockTransport:
     def __init__(self):
         self.incoming = asyncio.Queue()
         self.sent = asyncio.Queue()
+        self.cancelled = []
 
     def __aiter__(self):
         return self
@@ -20,10 +20,13 @@ class Socket:
         item = await self.incoming.get()
         if item is None:
             raise StopAsyncIteration
-        return json.dumps(item)
+        return item
 
-    async def send(self, value):
-        await self.sent.put(json.loads(value))
+    async def send_message(self, value, *, timeout=None):
+        await self.sent.put(value)
+
+    def cancel_request(self, request_id):
+        self.cancelled.append(request_id)
 
     async def close(self):
         await self.incoming.put(None)
@@ -43,12 +46,12 @@ class Socket:
 
 class ThreadKeyTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.ws = Socket()
-        self.conn = Connection(self.ws, "key", "agent-service", "http://unused/graphql")
+        self.transport = MockTransport()
+        self.conn = Connection(self.transport, "key", "agent-service", "http://unused/graphql")
         self.tasks = []
 
     async def asyncTearDown(self):
-        await self.ws.close()
+        await self.transport.close()
         await self.conn._listener_task
         self.conn._heartbeat_task.cancel()
         for task in self.tasks:
@@ -62,7 +65,7 @@ class ThreadKeyTests(unittest.IsolatedAsyncioTestCase):
         return task
 
     async def request(self):
-        return await asyncio.wait_for(self.ws.sent.get(), 1)
+        return await asyncio.wait_for(self.transport.sent.get(), 1)
 
     async def test_creation_and_resume_load_stored_defaults_and_pinned_rulebook(self):
         options = {
@@ -88,14 +91,14 @@ class ThreadKeyTests(unittest.IsolatedAsyncioTestCase):
             "refs": {"customer": "123"},
             "tags": ["priority"],
         }
-        await self.ws.reply(request, **metadata)
+        await self.transport.reply(request, **metadata)
         thread = await first
         # Supply changed creation defaults on resume; Engine's persisted values win.
         resumed = self.acquire("session:123", {"label": "Changed", "refs": {"customer": "456"}})
         request = await self.request()
         self.assertNotIn("rulebookName", request)
         self.assertEqual(request["serviceName"], "agent-service")
-        await self.ws.reply(request, **metadata)
+        await self.transport.reply(request, **metadata)
         self.assertIs(await resumed, thread)
         self.assertEqual((thread.thread_key, thread.label), ("session:123", "Session"))
         self.assertEqual(
@@ -110,7 +113,7 @@ class ThreadKeyTests(unittest.IsolatedAsyncioTestCase):
         resumed = self.acquire("session:123")
         request = await self.request()
         self.assertNotIn("rulebookName", request)
-        await self.ws.reply(request, **metadata)
+        await self.transport.reply(request, **metadata)
         self.assertEqual((await resumed).rulebook_version, 4)
 
     async def test_concurrent_out_of_order_responses_match_only_request_id(self):
@@ -118,11 +121,11 @@ class ThreadKeyTests(unittest.IsolatedAsyncioTestCase):
         second = self.acquire("second")
         req1, req2 = await self.request(), await self.request()
         self.assertNotEqual(req1["requestId"], req2["requestId"])
-        await self.ws.reply({**req1, "requestId": "wrong"}, threadId="wrong")
-        await self.ws.reply(req2, threadId="id-2")
+        await self.transport.reply({**req1, "requestId": "wrong"}, threadId="wrong")
+        await self.transport.reply(req2, threadId="id-2")
         self.assertEqual((await second).thread_key, "second")
         self.assertFalse(first.done())
-        await self.ws.reply(req1, threadId="id-1")
+        await self.transport.reply(req1, threadId="id-1")
         self.assertEqual((await first).thread_id, "id-1")
         self.assertFalse(self.conn._requests)
 
@@ -130,10 +133,10 @@ class ThreadKeyTests(unittest.IsolatedAsyncioTestCase):
         for message in ("thread is closed", "rulebook conflicts with stored thread"):
             task = self.acquire("session", {"rulebook": "other"})
             request = await self.request()
-            await self.ws.reply(request, status="error", message=message)
+            await self.transport.reply(request, status="error", message=message)
             with self.assertRaisesRegex(ThreadifyError, message):
                 await task
-            self.assertTrue(self.ws.sent.empty())
+            self.assertTrue(self.transport.sent.empty())
             self.assertFalse(self.conn._threads)
             self.assertFalse(self.conn._requests)
 
@@ -153,12 +156,12 @@ class ThreadKeyTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(options=options), self.assertRaises((TypeError, ValueError)):
                 await self.conn.thread("session", options)
-        self.assertTrue(self.ws.sent.empty())
+        self.assertTrue(self.transport.sent.empty())
 
     async def test_missing_or_mismatched_engine_identity_rejected(self):
         for response in ({"threadId": ""}, {"threadKey": "other"}):
             task = self.acquire("session")
-            await self.ws.reply(await self.request(), **response)
+            await self.transport.reply(await self.request(), **response)
             with self.assertRaisesRegex(RuntimeError, "invalid thread identity"):
                 await task
         self.assertFalse(self.conn._threads)
@@ -166,10 +169,10 @@ class ThreadKeyTests(unittest.IsolatedAsyncioTestCase):
     async def test_disconnect_rejects_pending_acquisition_without_retry(self):
         task = self.acquire("session")
         await self.request()
-        await self.ws.close()
+        await self.transport.close()
         with self.assertRaises(ConnectionError):
             await task
-        self.assertTrue(self.ws.sent.empty())
+        self.assertTrue(self.transport.sent.empty())
         self.assertFalse(self.conn._requests)
 
     async def test_trace_only_compatibility_loads_stored_rulebook_metadata(self):
@@ -177,7 +180,7 @@ class ThreadKeyTests(unittest.IsolatedAsyncioTestCase):
         self.tasks.append(task)
         request = await self.request()
         self.assertEqual(request["action"], "startThread")
-        await self.ws.incoming.put(
+        await self.transport.incoming.put(
             {
                 "action": "startThread",
                 "status": "success",
