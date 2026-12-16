@@ -147,7 +147,7 @@ At startup, await `connect_orders(engine_url, api_key)` and keep its connection 
 All live Engine communication (threads, steps, permissions, waits, notifications,
 and triggered steps) uses native HTTP/2 gRPC (`threadify.v1.ThreadifyService`).
 Archived reads (`DataRetriever`) use GraphQL over HTTP(S). Failed gRPC calls
-never fall back to another transport or automatically replay.
+never automatically replay.
 
 The Engine ingress must support native HTTP/2 gRPC at
 `/threadify.v1.ThreadifyService/*` under the supplied URL prefix. HTTPS verifies
@@ -235,11 +235,11 @@ thread = await conn.join(
 
 `await connection.thread(thread_key, options=None)` atomically creates or resumes
 an application-owned key within the authenticated company and caller's team.
-Keys are scoped **per team** (the `Default` team keeps the legacy unscoped
-derivation; non-default teams derive isolated IDs per team, so two different
-teams using the same key get separate threads). Use a session, order, or process
-ID that your application already knows; you do not need to persist Threadify's
-internal `thread_id` between requests.
+Keys are scoped **per team** (the `Default` team uses unscoped ID derivation;
+non-default teams derive isolated IDs per team, so two different teams using
+the same key get separate threads). Use a session, order, or process ID that
+your application already knows; you do not need to persist Threadify's internal
+`thread_id` between requests.
 
 ```python
 thread = await conn.thread("agent-session:123", {
@@ -272,12 +272,12 @@ Keys are trimmed, case-sensitive strings of at most 1024 UTF-8 bytes. Concurrent
 calls with the same key resolve to one thread. A key-only call on an unknown key
 creates a free-form thread, so initialize rulebook-bound sessions before collectors
 or other workers report activity. Closed, completed, and cancelled threads reject
-acquisition and further writes; use a new key for a new process. `join()` remains
-available for internal IDs and invitation tokens.
+acquisition and further writes; use a new key for a new process. Use `join()`
+for internal IDs and invitation tokens.
 
 ## Subscriptions
 
-Preferred API:
+Methods:
 
 - `subscribe(event, step_name, handler)`
 - `unsubscribe(event, step_name)`
