@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.9.0] - 2026-12-18
+
+### Changed (breaking)
+
+- Replaced `@step(..., trigger_only=True)` with `triggered_step(name, run, ...)` and typed `TriggeredStepContext.input` for Engine-triggered worker steps registered via `Threadify.connect(..., steps=[...])`.
+
 ## [0.8.0] - 2026-12-16
 
 ### Changed (breaking)
