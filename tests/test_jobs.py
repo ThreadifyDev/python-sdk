@@ -15,7 +15,7 @@ from threadify import (
     Threadify,
     ThreadifyError,
     TriggeredStepContext,
-    step,
+    triggered_step,
 )
 from threadify._generated import sdk_pb2
 from threadify.grpc_transport import _request as grpc_encode_request
@@ -205,16 +205,7 @@ async def test_app_job_lifecycle_checkpoint_replay_and_output():
         step1_ran = False
         step2_ran = False
 
-        @step(
-            "fulfill_paid_order",
-            trigger_only=True,
-            description="Reserve stock and dispatch",
-            version="3",
-            timeout="5m",
-            input_schema={"type": "object", "required": ["orderId"]},
-            retries=StepRetryOptions(attempts=4, backoff="10s"),
-        )
-        async def fulfill(ctx: TriggeredStepContext):
+        async def fulfill_fn(ctx: TriggeredStepContext):
             nonlocal step1_ran, step2_ran
             assert ctx.run.id == "run-1"
             assert ctx.run.attempt == 2
@@ -247,6 +238,16 @@ async def test_app_job_lifecycle_checkpoint_replay_and_output():
                 private_keys=["reservationId"],
             )
             return {"trackingNumber": shipment["trackingNumber"]}
+
+        fulfill = triggered_step(
+            "fulfill_paid_order",
+            fulfill_fn,
+            description="Reserve stock and dispatch",
+            version="3",
+            timeout="5m",
+            input_schema={"type": "object", "required": ["orderId"]},
+            retries=StepRetryOptions(attempts=4, backoff="10s"),
+        )
 
         conn = await Threadify.connect(
             engine.url,
@@ -363,8 +364,8 @@ async def test_non_retryable_error_and_graceful_close_release():
             slow_started.set()
             await asyncio.sleep(5)
 
-        non_retry = step("out_of_stock", fail_fn, trigger_only=True)
-        slow_worker = step("slow_worker", slow_fn, trigger_only=True)
+        non_retry = triggered_step("out_of_stock", fail_fn)
+        slow_worker = triggered_step("slow_worker", slow_fn)
 
         conn = await Threadify.connect(
             engine.url,
@@ -446,8 +447,7 @@ async def test_heartbeat_lease_lost_suppresses_complete_and_fails_step():
     engine = await MockEngine(handler).start()
     try:
 
-        @step("hb_job", trigger_only=True)
-        async def hb_job(ctx: TriggeredStepContext):
+        async def hb_job_fn(ctx: TriggeredStepContext):
             nonlocal step_exc
             await _wait_until(lambda: ctx.lease_lost, desc="lease_lost flag")
             try:
@@ -456,6 +456,8 @@ async def test_heartbeat_lease_lost_suppresses_complete_and_fails_step():
                 step_exc = exc
                 done_event.set()
                 raise
+
+        hb_job = triggered_step("hb_job", hb_job_fn)
 
         conn = await Threadify.connect(
             engine.url, "test-key", service_name="order-service", steps=[hb_job]
@@ -483,17 +485,19 @@ async def test_heartbeat_lease_lost_suppresses_complete_and_fails_step():
 
 @pytest.mark.asyncio
 async def test_validation_conflicts_concurrency_and_factory():
+    with pytest.raises(TypeError, match="run"):
+        triggered_step("missing_run")
+    with pytest.raises(TypeError, match="callable run callback"):
+        triggered_step("not_callable", "oops")
     with pytest.raises(TypeError, match="trigger_only"):
-        step("missing", lambda _ctx: None)
-    with pytest.raises(TypeError, match="trigger_only"):
-        step("false", lambda _ctx: None, trigger_only=False)
+        triggered_step("legacy_flag", lambda _ctx: None, trigger_only=True)
     with pytest.raises(TypeError):
-        step("", lambda _ctx: None, trigger_only=True)
+        triggered_step("", lambda _ctx: None)
     assert parse_duration_ms(timedelta(seconds=30)) == 30_000
     assert parse_duration_ms("1h30m") == 5_400_000
 
-    j1 = step("dup_job", lambda _ctx: None, trigger_only=True)
-    j2 = step("dup_job", lambda _ctx: None, trigger_only=True)
+    j1 = triggered_step("dup_job", lambda _ctx: None)
+    j2 = triggered_step("dup_job", lambda _ctx: None)
     with pytest.raises(ValueError, match="Duplicate step name"):
         await Threadify.connect("https://engine.test", "k", steps=[j1, j2])
 
@@ -541,10 +545,11 @@ async def test_validation_conflicts_concurrency_and_factory():
     engine = await MockEngine(conc_handler).start()
     try:
 
-        @step("one_at_a_time", trigger_only=True)
-        async def one_job(_ctx):
+        async def one_job_fn(_ctx):
             started.set()
             await unblock.wait()
+
+        one_job = triggered_step("one_at_a_time", one_job_fn)
 
         factory = Threadify.create(
             engine.url,

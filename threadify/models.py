@@ -172,7 +172,7 @@ class ConnectOptions:
             seen: set[str] = set()
             for item in self.steps:
                 if not isinstance(item, TriggeredStepDefinition):
-                    raise TypeError("Every entry in steps must be created with step(...)")
+                    raise TypeError("Every entry in steps must be created with triggered_step(...)")
                 if item.name in seen:
                     raise ValueError(f'Duplicate step name "{item.name}"')
                 seen.add(item.name)

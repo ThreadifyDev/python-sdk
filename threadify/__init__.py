@@ -14,7 +14,7 @@ from threadify.jobs import (
     StepRetryOptions,
     TriggeredStepContext,
     TriggeredStepDefinition,
-    step,
+    triggered_step,
 )
 from threadify.models import (
     AccessLevel,
@@ -76,7 +76,7 @@ __all__ = [
     "JobThreadSnapshot",
     "JobTriggerInfo",
     "NonRetryableError",
-    "step",
+    "triggered_step",
 ]
 
 __version__ = "0.8.0"

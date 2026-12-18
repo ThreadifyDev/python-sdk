@@ -7,11 +7,11 @@ import inspect
 import json
 import math
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal, overload
+from typing import TYPE_CHECKING, Any
 
 from threadify.models import (
     ACTION_JOB_COMPLETE,
@@ -214,7 +214,6 @@ class TriggeredStepDefinition:
     retry_attempts: int
     retry_backoff_ms: int
     run: Callable[[TriggeredStepContext], Any]
-    trigger_only: Literal[True] = field(default=True, init=False)
 
 
 def _build_thread_snapshot(data: dict[str, Any] | None) -> JobThreadSnapshot:
@@ -266,54 +265,22 @@ def _build_trigger_info(data: dict[str, Any] | None) -> JobTriggerInfo:
     )
 
 
-@overload
-def step(
+def triggered_step(
     name: str,
-    callback: Callable[[TriggeredStepContext], Any],
+    run: Callable[[TriggeredStepContext], Any],
     *,
-    trigger_only: Literal[True],
     description: str = "",
     version: str | int | None = None,
     input_schema: dict[str, Any] | None = None,
     timeout: str | int | float | timedelta | None = None,
     retries: StepRetryOptions | dict[str, Any] | None = None,
-) -> TriggeredStepDefinition: ...
-
-
-@overload
-def step(
-    name: str,
-    callback: None = None,
-    *,
-    trigger_only: Literal[True],
-    description: str = "",
-    version: str | int | None = None,
-    input_schema: dict[str, Any] | None = None,
-    timeout: str | int | float | timedelta | None = None,
-    retries: StepRetryOptions | dict[str, Any] | None = None,
-) -> Callable[[Callable[[TriggeredStepContext], Any]], TriggeredStepDefinition]: ...
-
-
-def step(
-    name: str,
-    callback: Callable[[TriggeredStepContext], Any] | None = None,
-    *,
-    trigger_only: Literal[True],
-    description: str = "",
-    version: str | int | None = None,
-    input_schema: dict[str, Any] | None = None,
-    timeout: str | int | float | timedelta | None = None,
-    retries: StepRetryOptions | dict[str, Any] | None = None,
-) -> (
-    TriggeredStepDefinition
-    | Callable[[Callable[[TriggeredStepContext], Any]], TriggeredStepDefinition]
-):
-    """Declare a step for Engine dispatch, directly or as @step(name, trigger_only=True)."""
-    if trigger_only is not True:
-        raise TypeError("step() requires trigger_only=True")
+) -> TriggeredStepDefinition:
+    """Declare a triggered step for Engine dispatch."""
     if not isinstance(name, str) or not name.strip():
-        raise TypeError("step() needs a non-empty name")
+        raise TypeError("triggered_step() needs a non-empty name")
     trimmed = name.strip()
+    if not callable(run):
+        raise TypeError(f'Triggered step "{trimmed}" needs a callable run callback')
 
     timeout_ms = parse_duration_ms(timeout, "timeout")
     retry_attempts = 0
@@ -345,23 +312,16 @@ def step(
     version_str = str(version).strip() if version is not None else ""
     desc_str = description if isinstance(description, str) else ""
 
-    def _finish(fn: Callable[[TriggeredStepContext], Any]) -> TriggeredStepDefinition:
-        if not callable(fn):
-            raise TypeError(f'Step "{trimmed}" needs a callable callback')
-        return TriggeredStepDefinition(
-            name=trimmed,
-            description=desc_str,
-            version=version_str,
-            input_schema=normalized_schema,
-            timeout_ms=timeout_ms,
-            retry_attempts=retry_attempts,
-            retry_backoff_ms=retry_backoff_ms,
-            run=fn,
-        )
-
-    if callback is not None:
-        return _finish(callback)
-    return _finish
+    return TriggeredStepDefinition(
+        name=trimmed,
+        description=desc_str,
+        version=version_str,
+        input_schema=normalized_schema,
+        timeout_ms=timeout_ms,
+        retry_attempts=retry_attempts,
+        retry_backoff_ms=retry_backoff_ms,
+        run=run,
+    )
 
 
 class _RunEntry:
@@ -387,7 +347,7 @@ class TriggeredStepContext(SubStepContext):
         conn: Connection,
         entry: _RunEntry,
         run: JobRunMeta,
-        input_data: Any,
+        input_data: Mapping[str, Any],
         trigger: JobTriggerInfo,
         thread: JobThreadSnapshot,
     ):
@@ -409,7 +369,7 @@ class TriggeredStepContext(SubStepContext):
         return self._run
 
     @property
-    def input(self) -> Any:
+    def input(self) -> Mapping[str, Any]:
         return self._input
 
     @property
@@ -584,7 +544,7 @@ class AppJobRunner:
         specs: list[dict[str, Any]] = []
         for definition in jobs:
             if not isinstance(definition, TriggeredStepDefinition):
-                raise TypeError("Every entry in steps must be created with step(...)")
+                raise TypeError("Every entry in steps must be created with triggered_step(...)")
             if definition.name in local_map:
                 raise ValueError(f'Duplicate step name "{definition.name}" passed to connect()')
             local_map[definition.name] = definition

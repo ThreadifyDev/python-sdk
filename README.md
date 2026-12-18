@@ -127,12 +127,13 @@ call `ctx.triggerStep("send_receipt", { orderId })` to queue it. The SDK runs
 the callback on dispatch and checkpoints `send_receipt` when it succeeds.
 
 ```python
-from threadify import Threadify, step
+from threadify import Threadify, triggered_step
 
-@step("send_receipt", trigger_only=True)
-async def send_receipt(ctx):
+async def handle_send_receipt(ctx):
     await email_receipt(ctx.input["orderId"], idempotency_key=ctx.run.id)
     ctx.success("Receipt sent")
+
+send_receipt = triggered_step("send_receipt", handle_send_receipt)
 
 async def connect_orders(engine_url, api_key):
     return await Threadify.connect(
