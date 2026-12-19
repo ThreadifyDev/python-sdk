@@ -863,6 +863,58 @@ class Connection:
     async def get_thread_chain(self, root_id: str, max_depth: int = 3) -> list[ArchivedThread]:
         return await self._get_data_retriever().get_thread_chain(root_id, max_depth)
 
+    async def get_profile(
+        self,
+        slug: str,
+        ref_value: str,
+        *,
+        sections: list[str] | None = None,
+        range: str | None = None,
+        version: int | None = None,
+    ) -> dict[str, Any]:
+        """Fetch evaluated sectioned profile data for an entity."""
+        return await self._get_data_retriever().get_profile(
+            slug, ref_value, sections=sections, range=range, version=version
+        )
+
+    async def get_profile_section(
+        self,
+        slug: str,
+        ref_value: str,
+        section: str,
+        *,
+        range: str | None = None,
+        version: int | None = None,
+    ) -> dict[str, Any]:
+        """Fetch one named section of an entity's profile data."""
+        return await self._get_data_retriever().get_profile_section(
+            slug, ref_value, section, range=range, version=version
+        )
+
+    async def list_profile_entities(
+        self,
+        slug: str,
+        *,
+        sections: list[str] | None = None,
+        range: str | None = None,
+        version: int | None = None,
+        updated_since: str | None = None,
+        limit: int | None = None,
+        offset: int | None = None,
+        include_data: bool = True,
+    ) -> dict[str, Any]:
+        """List or incrementally export entity profiles with sectioned data (for ETLs)."""
+        return await self._get_data_retriever().list_profile_entities(
+            slug,
+            sections=sections,
+            range=range,
+            version=version,
+            updated_since=updated_since,
+            limit=limit,
+            offset=offset,
+            include_data=include_data,
+        )
+
     async def reconnect(self) -> None:
         """Resubscribe to all active subscriptions after a reconnection."""
         if not self._connected:

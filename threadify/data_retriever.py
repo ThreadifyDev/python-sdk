@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -120,6 +121,52 @@ class GraphQLClient:
             )
 
         return result.get("data", {})
+
+    def _base_url(self) -> str:
+        url = self._url.rstrip("/")
+        if url.endswith("/graphql"):
+            return url[: -len("/graphql")]
+        return url
+
+    async def rest_get(
+        self, path: str, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Execute an authenticated REST GET against the Engine API."""
+        query_params: dict[str, str] = {}
+        for k, v in (params or {}).items():
+            if v is None or v == "":
+                continue
+            if isinstance(v, (list, tuple)):
+                cleaned = [str(item) for item in v if str(item)]
+                if cleaned:
+                    query_params[k] = ",".join(cleaned)
+            elif isinstance(v, bool):
+                query_params[k] = "true" if v else "false"
+            else:
+                query_params[k] = str(v)
+
+        resp = await self._client.get(
+            f"{self._base_url()}{path}",
+            params=query_params or None,
+            headers={
+                "Accept": "application/json",
+                "X-API-Key": self._api_key,
+            },
+        )
+        if resp.status_code != 200:
+            from threadify.waiting import http_error
+
+            msg = resp.text
+            try:
+                body = resp.json()
+                if isinstance(body, dict):
+                    msg = body.get("message") or body.get("error") or msg
+            except Exception:
+                pass
+            raise http_error(
+                resp.status_code, f"Profile API request failed: {resp.status_code} {msg}"
+            )
+        return resp.json()
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -243,6 +290,70 @@ class DataRetriever:
         )
         chain_list = data.get("threadChain") or []
         return [ArchivedThread(t, self._client) for t in chain_list if isinstance(t, dict)]
+
+    async def get_profile(
+        self,
+        slug: str,
+        ref_value: str,
+        *,
+        sections: list[str] | None = None,
+        range: str | None = None,
+        version: int | None = None,
+    ) -> dict[str, Any]:
+        """Fetch evaluated sectioned profile data for an entity."""
+        if not slug or not ref_value:
+            raise ValueError("slug and ref_value are required")
+        path = f"/v1/profiles/{quote(slug, safe='')}/entities/{quote(ref_value, safe='')}"
+        return await self._client.rest_get(
+            path, {"sections": sections, "range": range, "version": version}
+        )
+
+    async def get_profile_section(
+        self,
+        slug: str,
+        ref_value: str,
+        section: str,
+        *,
+        range: str | None = None,
+        version: int | None = None,
+    ) -> dict[str, Any]:
+        """Fetch one named section of an entity's profile data."""
+        if not slug or not ref_value or not section:
+            raise ValueError("slug, ref_value, and section are required")
+        path = (
+            f"/v1/profiles/{quote(slug, safe='')}/entities/{quote(ref_value, safe='')}"
+            f"/sections/{quote(section, safe='')}"
+        )
+        return await self._client.rest_get(path, {"range": range, "version": version})
+
+    async def list_profile_entities(
+        self,
+        slug: str,
+        *,
+        sections: list[str] | None = None,
+        range: str | None = None,
+        version: int | None = None,
+        updated_since: str | None = None,
+        limit: int | None = None,
+        offset: int | None = None,
+        include_data: bool = True,
+    ) -> dict[str, Any]:
+        """List or incrementally export entity profiles with sectioned data (for ETLs)."""
+        if not slug:
+            raise ValueError("slug is required")
+        path = f"/v1/profiles/{quote(slug, safe='')}/entities"
+        return await self._client.rest_get(
+            path,
+            {
+                "sections": sections,
+                "range": range,
+                "version": version,
+                "updated_since": updated_since,
+                "limit": limit,
+                "offset": offset,
+                "include_data": False if not include_data else None,
+            },
+        )
 
 
 class ArchivedThread:
