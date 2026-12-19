@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.10.0] - 2026-12-19
+
+### Added
+
+- Added `connection.get_profile(...)`, `connection.get_profile_section(...)`, and `connection.list_profile_entities(...)` (and matching `DataRetriever` methods) for reading sectioned Entity Profile data and incremental ETL exports over `/v1/profiles`.
+
 ## [0.9.0] - 2026-12-18
 
 ### Changed (breaking)
